@@ -45,7 +45,7 @@ def program(tree):
 HARNESS = r"""
 use std::cell::RefCell;
 type Result<T = ()> = std::result::Result<T, i32>;
-type Coherent<T> = Box<T>;
+type Coherent<'a, T> = Box<T>;
 const EIO: i32 = -5;
 macro_rules! dev_err {
     ($log:expr, $($arg:tt)*) => { $log.borrow_mut().push(format!($($arg)*)) }
@@ -55,7 +55,7 @@ macro_rules! dev_warn {
 }
 struct Aop;
 impl Aop {
-    fn shared_buffer(&self, contents: &[u8]) -> Result<Coherent<[u8]>> {
+    unsafe fn shared_buffer(&self, contents: &[u8]) -> Result<Coherent<'static, [u8]>> {
         Ok(contents.into())
     }
 }
