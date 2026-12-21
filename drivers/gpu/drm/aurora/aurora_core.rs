@@ -4497,6 +4497,39 @@ mod tests {
         drop(a1); eqs!(ledger.totals() => (0, 0), (a.unreclaimable(), a.bytes()) => (0, (0, 0)));
     }
 
+    #[test]
+    fn test_internal_bo_reservation_enforces_client_limit() {
+        use kernel::sync::Arc;
+        let pg = chip::PAGE_SIZE as u64;
+        let ring = chip::MAX_RING_BYTES as u64;
+        let per_queue = ring + pg;
+        let ledger = ok!(Arc::new(
+            gem::Ledger::new(4 * per_queue, 2 * per_queue),
+            GFP_KERNEL,
+        ));
+        let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let (r1_sz, r1) = ok!(gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file));
+        let (p1_sz, p1) = ok!(gem::internal_bo_reservation(chip::PAGE_SIZE, &ledger, &file));
+        let (_r2_sz, r2) = ok!(gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file));
+        let (_p2_sz, p2) = ok!(gem::internal_bo_reservation(chip::PAGE_SIZE, &ledger, &file));
+        eqs!(
+            (r1_sz as u64, p1_sz as u64) => (ring, pg),
+            (file.unreclaimable(), ledger.totals()) => (2 * per_queue, (2 * per_queue, 0))
+        );
+        /* A third max-size queue ring exceeds the process client_limit. */
+        eqs!(
+            gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file).err()
+                => Some(ENOMEM),
+            gem::internal_bo_reservation(0, &ledger, &file).err() => Some(EINVAL),
+            file.unreclaimable() => 2 * per_queue
+        );
+        drop((r1, p1));
+        eqs!((file.unreclaimable(), ledger.totals()) => (per_queue, (per_queue, 0)));
+        let (_r3_sz, r3) = ok!(gem::internal_bo_reservation(chip::MAX_RING_BYTES as usize, &ledger, &file));
+        drop((r2, p2, r3));
+        eqs!((file.unreclaimable(), ledger.totals()) => (0, (0, 0)));
+    }
+
     #[test] fn test_classic_priority_order() {
         use fw::{classic_outranked as out, classic_waiter_live as live,
             CLASSIC_WAITER_GRACE_NS as G};
@@ -12861,11 +12894,11 @@ mod tests {
             v27_2_rt::tier3_recheck_next(true, false, 8) => (Some(10_000_000), 9),
             v27_2_rt::tier3_recheck_next(true, false, 9) => (Some(10_000_000), 9)
         );
-        // Epilogue fast polls are capped at TIER3_EPILOGUE_MAX_TRIES (~80 us), then transition
+        // Epilogue fast polls are capped at TIER3_EPILOGUE_MAX_TRIES (~240 us), then transition
         // to exponential backoff even if another engine reports progress.
         let ep_max = v27_2_rt::TIER3_EPILOGUE_MAX_TRIES;
         eqs!(
-            ep_max => 8,
+            ep_max => 24,
             v27_2_rt::tier3_recheck_next_epilogue(false, false, true, 3, 5) => (None, 0, 0),
             v27_2_rt::tier3_recheck_next_epilogue(true, false, false, 0, 5) => (Some(40_000), 1, 0),
             v27_2_rt::tier3_recheck_next_epilogue(true, true, false, 4, 5) => (Some(20_000), 0, 0),
