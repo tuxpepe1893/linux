@@ -2132,11 +2132,11 @@ mod tests {
         let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
         let stub = shim::fence_stub();
         so.add_point(ok!(FenceChain::new()), &stub, 2);
-        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &stub, 2);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &stub, &stub, 2);
         let c2 = ok!(so.fence_get());
         checks!(!shim::fence_is_signaled(c2.raw())); eqs!(page.completed_timeline => 0);
         so.add_point(ok!(FenceChain::new()), &f3, 3);
-        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &f3, 3);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &f3, &f3, 3);
         eqs!(page.completed_timeline => 0, slot.retire_hardirq(s1, 1) => 1);
         ok!(shim::fence_wait(c1.raw(), 1000)); ok!(shim::fence_wait(c2.raw(), 1000));
         eqs!(page.completed_timeline => 2, slot.retire_hardirq(s3, 1) => 1,
@@ -12097,6 +12097,232 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_demand_effort() {
+        use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
+
+        let mut e = M5Effort::new();
+        let t0 = 1_000_000_000u64;
+
+        // Light paced compositing: no waiters, not GPU-bound -> 0 on M5, FULL_EFFORT on non-M5.
+        assert!(!e.note_bound(false));
+        assert!(!e.note_waiters(t0, (0, 0)));
+        assert!(!e.note_compute_waiters(t0, (0, 0)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+        assert_eq!(m5_submission_effort(false, &e), FULL_EFFORT);
+
+        // Active host waiter lifts M5 effort to FULL_EFFORT and holds for EFFORT_IDLE_HOLD_NS.
+        assert!(e.note_waiters(t0 + 1_000_000, (1, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(!e.note_waiters(t0 + 1_000_000 + EFFORT_IDLE_HOLD_NS - 1, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_waiters(t0 + 1_000_000 + EFFORT_IDLE_HOLD_NS, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // A wait that began and completed between polls still lifts via seen_waits delta.
+        let t1 = t0 + 50_000_000;
+        assert!(e.note_waiters(t1, (0, 2)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_waiters(t1 + EFFORT_IDLE_HOLD_NS, (0, 2)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Pure-compute waiter lifts M5 effort independently and decays after 16 ms.
+        let t2 = t1 + 50_000_000;
+        assert!(e.note_compute_waiters(t2, (1, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(!e.note_compute_waiters(t2 + EFFORT_IDLE_HOLD_NS - 1, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_compute_waiters(t2 + EFFORT_IDLE_HOLD_NS, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Sustained GPU-bound loop lifts without host waiters and drops once unbound.
+        assert!(e.note_bound(true));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_bound(false));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Reset clears latched state (suspend / quiesce).
+        assert!(e.note_bound(true));
+        assert!(e.note_waiters(t2 + 100_000_000, (1, 3)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        e.reset();
+        assert_eq!(m5_submission_effort(true, &e), 0);
+    }
+
+    #[test]
+    fn test_m5_exported_out_fence_waiter_tracking() {
+        use kernel::dma_fence::{FenceChain, RawDmaFence};
+        let slot = stamp_slot!(24, 0);
+        let (w0, c0) = shim::out_waiters();
+        let (cw0, cc0) = shim::out_compute_waiters();
+
+        // 1) Exported render fence: host wait increments out_waiters, not out_compute_waiters.
+        let (f_rend, s_rend) = ok!(slot.push(false));
+        let out_rend = ok!(shim::OutFence::new()).arm_exported(&[f_rend.raw()], None, false);
+        eqs!(shim::out_waiters() => (w0, c0), shim::out_compute_waiters() => (cw0, cc0));
+        // SAFETY: `out_rend` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_rend.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 1),
+            shim::out_compute_waiters() => (cw0, cc0)
+        );
+        eqs!(slot.retire_hardirq(s_rend, 1) => 1);
+        ok!(shim::fence_wait(out_rend.raw(), 1000));
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 1),
+            shim::out_compute_waiters() => (cw0, cc0)
+        );
+
+        // 2) Exported pure-compute fence: host wait increments both waiter pairs.
+        let (f_comp, s_comp) = ok!(slot.push(true));
+        let out_comp = ok!(shim::OutFence::new()).arm_exported(&[f_comp.raw()], None, true);
+        // SAFETY: `out_comp` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_comp.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 2),
+            shim::out_compute_waiters() => (cw0 + 1, cc0 + 1)
+        );
+        eqs!(slot.retire_hardirq(s_comp, 1) => 1);
+        ok!(shim::fence_wait(out_comp.raw(), 1000));
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 2),
+            shim::out_compute_waiters() => (cw0, cc0 + 1)
+        );
+
+        // 3) Internal scope chaining over an exported fence unwraps to inner non-exported
+        //    children: it does not count as a host waiter AND leaves out_prev un-signaled so a
+        //    subsequent host wait on out_prev still counts and lifts effort.
+        let (f_prev, s_prev) = ok!(slot.push(true));
+        let (f_next, s_next) = ok!(slot.push(true));
+        let out_prev = ok!(shim::OutFence::new()).arm_exported(&[f_prev.raw()], None, true);
+        let out_chained = ok!(shim::OutFence::new()).arm_exported(
+            &[out_prev.raw(), f_next.raw()], None, true,
+        );
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 2),
+            shim::out_compute_waiters() => (cw0, cc0 + 1)
+        );
+        // Host wait on out_prev AFTER out_chained was armed over it still increments by 1.
+        // SAFETY: `out_prev` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_prev.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 3),
+            shim::out_compute_waiters() => (cw0 + 1, cc0 + 2)
+        );
+        // Waiting on the chained fence itself also counts.
+        // SAFETY: `out_chained` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_chained.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 2, c0 + 4),
+            shim::out_compute_waiters() => (cw0 + 2, cc0 + 3)
+        );
+        eqs!(slot.retire_hardirq(s_next, 1) => 2);
+        ok!(shim::fence_wait(out_prev.raw(), 1000));
+        ok!(shim::fence_wait(out_chained.raw(), 1000));
+        let _ = s_prev;
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 4),
+            shim::out_compute_waiters() => (cw0, cc0 + 3)
+        );
+
+        // 4) Idle queue submits frame N (anchor_fence_N on cumulative timeline), then frame N+1
+        //    builds its scope via ProgressTimeline::scope_prev() (inner chain). A subsequent host
+        //    wait on frame N's anchor fence must still count and lift effort.
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        let (fn0, sn0) = ok!(slot.push(false));
+        let anchor_n = ok!(shim::OutFence::new()).arm_exported(&[fn0.raw()], None, false);
+        so.add_point(ok!(FenceChain::new()), &anchor_n, 1);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &anchor_n, &fn0, 1);
+        let prev_head = ok!(so.fence_get());
+        let scope_prev = ok!(tl.scope_prev(&prev_head));
+        let (fn1, sn1) = ok!(slot.push(false));
+        let scope_n1 = ok!(shim::OutFence::new()).arm_exported(
+            &[scope_prev.raw(), fn1.raw()], None, false,
+        );
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 4),
+            shim::out_compute_waiters() => (cw0, cc0 + 3)
+        );
+        // Host waits on frame N's anchor fence AFTER frame N+1 armed its scope.
+        // SAFETY: `anchor_n` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(anchor_n.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 5),
+            shim::out_compute_waiters() => (cw0, cc0 + 3)
+        );
+        eqs!(slot.retire_hardirq(sn0, 1) => 1);
+        ok!(shim::fence_wait(anchor_n.raw(), 1000));
+        eqs!(shim::out_waiters() => (w0, c0 + 5), page.completed_timeline => 1);
+        eqs!(slot.retire_hardirq(sn1, 1) => 1);
+        ok!(shim::fence_wait(scope_n1.raw(), 1000));
+        tl.detach();
+
+        // 5) Unwrapping exported inputs must never drop sibling fences when AURORA_OUT_CHILDREN
+        //    (8) would overflow: an 8-child exported fence plus a live sibling keeps the sibling
+        //    attached so the combined fence cannot signal before the sibling finishes.
+        let (f0, _s0) = ok!(slot.push(false));
+        let (f1, _s1) = ok!(slot.push(false));
+        let (f2, _s2) = ok!(slot.push(false));
+        let (f3, _s3) = ok!(slot.push(false));
+        let (f4, _s4) = ok!(slot.push(false));
+        let (f5, _s5) = ok!(slot.push(false));
+        let (f6, _s6) = ok!(slot.push(false));
+        let (f7, s7) = ok!(slot.push(false));
+        let (f_sib, s_sib) = ok!(slot.push(false));
+        let out_full = ok!(shim::OutFence::new()).arm_exported(
+            &[
+                f0.raw(), f1.raw(), f2.raw(), f3.raw(),
+                f4.raw(), f5.raw(), f6.raw(), f7.raw(),
+            ],
+            None,
+            false,
+        );
+        let out_with_sib = ok!(shim::OutFence::new()).arm_exported(
+            &[out_full.raw(), f_sib.raw()], None, false,
+        );
+        eqs!(slot.retire_hardirq(s7, 1) => 8);
+        ok!(shim::fence_wait(out_full.raw(), 1000));
+        // SAFETY: `out_with_sib` is a live `dma_fence` reference owned by this test.
+        assert!(!unsafe { kernel::bindings::dma_fence_is_signaled(out_with_sib.raw()) });
+        eqs!(slot.retire_hardirq(s_sib, 1) => 1);
+        ok!(shim::fence_wait(out_with_sib.raw(), 1000));
+
+        // 6) Repeated cumulative-only timeline submissions must garbage-collect signaled
+        //    inner_chain nodes instead of pinning every finished hardware fence until detach.
+        let mut page2 = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so2 = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page2` outlives `tl2` and `tl2.detach()` runs before `page2` drops.
+        let tl2 = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page2.completed_timeline) });
+        let (f_first, s_first) = ok!(slot.push(false));
+        {
+            let a1 = ok!(shim::OutFence::new()).arm_exported(&[f_first.raw()], None, false);
+            so2.add_point(ok!(FenceChain::new()), &a1, 1);
+            tl2.arm_syncobj(ok!(shim::TimelineNode::new()), &so2, &a1, &f_first, 1);
+            eqs!(slot.retire_hardirq(s_first, 1) => 1);
+            ok!(shim::fence_wait(a1.raw(), 1000));
+        }
+        for pt in 2u64..=16 {
+            let (fk, sk) = ok!(slot.push(false));
+            let ak = ok!(shim::OutFence::new()).arm_exported(&[fk.raw()], None, false);
+            so2.add_point(ok!(FenceChain::new()), &ak, pt);
+            tl2.arm_syncobj(ok!(shim::TimelineNode::new()), &so2, &ak, &fk, pt);
+            eqs!(slot.retire_hardirq(sk, 1) => 1);
+            ok!(shim::fence_wait(ak.raw(), 1000));
+        }
+        // Only this test's local `f_first` handle should remain; inner_chain GC dropped the rest.
+        // SAFETY: `f_first` is a live `dma_fence` reference owned by this test.
+        let first_refs = unsafe { (*f_first.raw()).refcount.refcount.refs.counter };
+        assert_eq!(first_refs, 1);
+        tl2.detach();
+    }
+
+    #[test]
     fn test_j700_26b123_profile_initdata_pools_and_commands() {
         fn rd32(b: &[u8], off: usize) -> u32 {
             u32::from_le_bytes(ok!((*ok!(b.get(off..off + 4))).try_into()))
@@ -17180,6 +17406,84 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_thermal_t8142_capability_and_budget_control() {
+        use fw::{M5PowerProfile, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+
+        let j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let j704 = ok!(chip::select_t8142_for_opp_count(14));
+        let m5_pro = ok!(chip::lookup_by_id(0x6050));
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        let g17p_26 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [16, 4, 0]);
+        checks!(
+            j813.has_m5_thermal_governor(),
+            j704.has_m5_thermal_governor(),
+            m5_pro.has_m5_thermal_governor(),
+            g18.has_m5_thermal_governor(),
+            !g17p_26.has_m5_thermal_governor(),
+            !j813.has_m5_policy_gpu_power(),
+            !j704.has_m5_policy_gpu_power(),
+            !g18.has_m5_policy_gpu_power(),
+            m5_pro.has_m5_policy_gpu_power(),
+        );
+
+        /* T8142 passes power_mw = 0 (common26 policy omits 0xad4); ceiling clamps cleanly to
+         * the board's live Region C budget (24,240 mW J813/J815, 38,110 mW J704). */
+        for max_mw in [j813.max_power_budget, j704.max_power_budget] {
+            let mut st = M5ThermalState::new();
+            let mut live = max_mw;
+
+            /* Below engage (target - 4 C = 96 C): Region C stays untouched. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(95_000), false, T,
+            );
+            eqs!(pub_mw => None);
+
+            /* At engage (96 C): PI engages below max_mw in 250 mW steps. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(96_000), false,
+                2 * T,
+            );
+            let engaged = ok!(pub_mw);
+            checks!(engaged >= 10_000 && engaged < max_mw && engaged % 250 == 0);
+            live = engaged;
+
+            /* Sustained heat above target drives budget further down, never below 10 W floor. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(103_000), false,
+                3 * T,
+            );
+            let hot = ok!(pub_mw);
+            checks!(hot >= 10_000 && hot < engaged && hot % 250 == 0);
+            live = hot;
+
+            /* Firmware emergency clamp holds the live budget steady without releasing. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, true, 0, M5PowerProfile::Balanced, Some(101_000), false,
+                4 * T,
+            );
+            eqs!(pub_mw => None);
+
+            /* CLPC low-power cap below current budget clamps further. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 11_000, M5PowerProfile::LowPower, Some(92_000),
+                false, 5 * T,
+            );
+            let capped = ok!(pub_mw);
+            checks!(capped <= 11_000 && capped % 250 == 0);
+            live = capped;
+
+            /* Idle restores exact calibrated maximum budget. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, None, true, 6 * T,
+            );
+            eqs!(pub_mw => Some(max_mw));
+        }
+    }
+
+    #[test]
     fn test_debugfs_power_offsets_and_buffer_helpers() {
         eqs!(
             fw::m5_status_cfg_target_offsets(true) => [0x128, 0x12c, 0x144],
@@ -17352,6 +17656,65 @@ mod tests {
     }
 
     #[test]
+    fn test_ksm_slot_descriptor_matches_masks_hw_state() {
+        eqs!(
+            fw::KSM_SLOT_STATE_MASK => 0x1f,
+            fw::KSM_SLOT_ADDRESS_MASK & fw::KSM_SLOT_STATE_MASK => 0,
+            fw::KSM_SLOT_ADDRESS_MASK | fw::KSM_SLOT_STATE_MASK => 0x0000_07ff_ffff_ffff,
+        );
+
+        /* Exact live J616C post-recovery readback on TA qid=6 (dm=0, prio=2). */
+        let live_expected = fw::ksm_slot_descriptor(0x70_6060_0000, 0, 2);
+        let live_readback = 0x1100_0070_6060_000c;
+        eqs!(live_expected => 0x1100_0070_6060_0000);
+        /* Negative control: raw equality fails on hardware-owned low-5-bit state 0x0c. */
+        checks!(
+            live_readback != live_expected,
+            fw::ksm_slot_descriptor_matches(live_expected, live_readback),
+        );
+
+        /* All low-5-bit hardware slot state values match across all valid (dm, prio, gva). */
+        for dm in 0u64..=2 {
+            for prio in 0u8..=3 {
+                for gva in [0x20u64, 0x70_6060_0000, fw::KSM_SLOT_ADDRESS_MASK] {
+                    let expected = fw::ksm_slot_descriptor(gva, dm, prio);
+                    eqs!(expected & fw::KSM_SLOT_STATE_MASK => 0);
+                    for state in 0u64..=fw::KSM_SLOT_STATE_MASK {
+                        checks!(fw::ksm_slot_descriptor_matches(expected, expected | state));
+                    }
+                }
+            }
+        }
+
+        /* Every software-defined bit [63:5] (kick_gva, reserved, prio, dm) must match. */
+        for state in [0u64, 0x0c, fw::KSM_SLOT_STATE_MASK] {
+            for bit in 5u32..64 {
+                let flipped = (live_expected | state) ^ (1u64 << bit);
+                checks!(!fw::ksm_slot_descriptor_matches(live_expected, flipped));
+            }
+        }
+
+        /* Cross-dm and cross-prio mismatches must still fail even with low-5-bit state. */
+        for dm in 0u64..=2 {
+            for prio in 0u8..=3 {
+                let other = fw::ksm_slot_descriptor(0x70_6060_0000, dm, prio) | 0x0c;
+                eqs!(
+                    fw::ksm_slot_descriptor_matches(live_expected, other) => (dm == 0 && prio == 2),
+                );
+            }
+        }
+
+        /* Bus-fault, zero, and misaligned expected values must be rejected. */
+        checks!(
+            !fw::ksm_slot_descriptor_matches(live_expected, 0),
+            !fw::ksm_slot_descriptor_matches(live_expected, 0x0c),
+            !fw::ksm_slot_descriptor_matches(live_expected, u64::MAX),
+            !fw::ksm_slot_descriptor_matches(live_expected | 1, live_expected | 1),
+            !fw::ksm_slot_descriptor_matches(live_expected | 0x0c, live_expected | 0x0c),
+        );
+    }
+
+    #[test]
     fn test_classic_tx_remaining_mask_order() {
         let all = (1u32 << 1) | (1u32 << 0) | (1u32 << 2);
         let render = (1u32 << 1) | (1u32 << 0);
@@ -17365,6 +17728,164 @@ mod tests {
             // Render pair failing at FS retries both FS and TA; failing at TA retries only TA.
             fw::classic_tx_remaining_mask(render, 1) => render,
             fw::classic_tx_remaining_mask(render, 0) => 1u32 << 0
+        );
+    }
+
+    #[test]
+    fn test_ksm_program_slot_descriptor_poll_and_fallback() {
+        use core::cell::Cell;
+
+        struct MockKsm {
+            running: [Cell<u64>; 2],
+            clear_hi: Cell<u64>,
+            clear_polls_left: Cell<u32>,
+            stuck_running: bool,
+            mbox_tag: Cell<u64>,
+            mbox_takes: bool,
+            direct_takes: bool,
+            hw_state: u64,
+            slot_desc: Cell<u64>,
+            select: Cell<u64>,
+            direct_writes: Cell<u32>,
+            run_sets: Cell<u32>,
+            barriers: Cell<u32>,
+            delays: Cell<u32>,
+            clear_before_mbox: Cell<bool>,
+            saw_mbox_write: Cell<bool>,
+        }
+
+        impl MockKsm {
+            fn new(
+                running: [u64; 2], clear_polls_left: u32, stuck_running: bool, mbox_takes: bool,
+                direct_takes: bool, hw_state: u64, initial_desc: u64,
+            ) -> Self {
+                Self {
+                    running: [Cell::new(running[0]), Cell::new(running[1])],
+                    clear_hi: Cell::new(0),
+                    clear_polls_left: Cell::new(clear_polls_left),
+                    stuck_running,
+                    mbox_tag: Cell::new(0),
+                    mbox_takes,
+                    direct_takes,
+                    hw_state,
+                    slot_desc: Cell::new(initial_desc),
+                    select: Cell::new(u64::MAX),
+                    direct_writes: Cell::new(0),
+                    run_sets: Cell::new(0),
+                    barriers: Cell::new(0),
+                    delays: Cell::new(0),
+                    clear_before_mbox: Cell::new(false),
+                    saw_mbox_write: Cell::new(false),
+                }
+            }
+
+            fn run(&self, qid: u32, desc: u64) -> core::result::Result<(), u64> {
+                let desc_tag = regs::KSM_SLOT_DESCRIPTOR | regs::KSM_MAILBOX_FLAGS
+                    | (u64::from(qid) << 43);
+                fw::ksm_program_slot_descriptor(
+                    qid,
+                    desc,
+                    |off| {
+                        if off == regs::KSM_RUNNING[0] {
+                            self.running[0].get()
+                        } else if off == regs::KSM_RUNNING[1] {
+                            self.running[1].get()
+                        } else if off == regs::KSM_MAILBOX_DATA {
+                            if self.mbox_tag.get() == desc_tag {
+                                self.slot_desc.get()
+                            } else {
+                                0
+                            }
+                        } else if off == regs::KSM_SLOT_DESCRIPTOR as usize {
+                            self.slot_desc.get()
+                        } else {
+                            0
+                        }
+                    },
+                    |off, val| {
+                        if off == regs::KSM_RUN_CLEAR + 8 {
+                            self.clear_hi.set(val);
+                        } else if off == regs::KSM_RUN_CLEAR {
+                            if !self.saw_mbox_write.get() {
+                                self.clear_before_mbox.set(true);
+                            }
+                            if !self.stuck_running && self.clear_polls_left.get() == 0 {
+                                self.running[0].set(self.running[0].get() & !val);
+                                self.running[1].set(self.running[1].get() & !self.clear_hi.get());
+                            }
+                        } else if off == regs::KSM_MAILBOX_TAG {
+                            self.mbox_tag.set(val);
+                        } else if off == regs::KSM_MAILBOX_DATA {
+                            self.saw_mbox_write.set(true);
+                            if self.mbox_tag.get() == desc_tag && self.mbox_takes {
+                                self.slot_desc.set(val | self.hw_state);
+                            }
+                        } else if off == regs::KSM_SELECT {
+                            self.select.set(val);
+                        } else if off == regs::KSM_SLOT_DESCRIPTOR as usize {
+                            self.direct_writes.set(self.direct_writes.get() + 1);
+                            if self.direct_takes {
+                                self.slot_desc.set(val | self.hw_state);
+                            }
+                        } else if off == regs::KSM_RUN_SET + 8 {
+                            self.running[1].set(self.running[1].get() | val);
+                        } else if off == regs::KSM_RUN_SET {
+                            self.run_sets.set(self.run_sets.get() + 1);
+                            self.running[0].set(self.running[0].get() | val);
+                        }
+                    },
+                    || self.barriers.set(self.barriers.get() + 1),
+                    || {
+                        self.delays.set(self.delays.get() + 1);
+                        let left = self.clear_polls_left.get();
+                        if !self.stuck_running && left > 0 {
+                            self.clear_polls_left.set(left - 1);
+                            if left == 1 {
+                                self.running[0].set(0);
+                                self.running[1].set(0);
+                            }
+                        }
+                    },
+                )
+            }
+        }
+
+        let desc = fw::ksm_slot_descriptor(0x70_6060_0000, 0, 2);
+
+        /* 1. Running slot stops after 3 us poll; mailbox readback retains 0x0c and succeeds. */
+        let m1 = MockKsm::new([1u64 << 6, 0], 3, false, true, true, 0x0c, desc | 0x0c);
+        checks!(m1.run(6, desc).is_ok(), m1.clear_before_mbox.get());
+        eqs!(
+            m1.delays.get() => 3,
+            m1.barriers.get() => 2,
+            m1.direct_writes.get() => 0,
+            m1.run_sets.get() => 1,
+            m1.running[0].get() => 1u64 << 6,
+        );
+
+        /* 2. Mailbox ignored -> direct KSM_SELECT fallback accepts descriptor | 0x0c. */
+        let m2 = MockKsm::new([0, 0], 0, false, false, true, 0x0c, 0);
+        checks!(m2.run(6, desc).is_ok());
+        eqs!(
+            m2.select.get() => 6,
+            m2.direct_writes.get() => 1,
+            m2.run_sets.get() => 1,
+            m2.running[0].get() => 1u64 << 6,
+        );
+
+        /* 3. Genuine refusal (upper bits wrong) returns Err(readback) without KSM_RUN_SET. */
+        let wrong = (desc ^ (1u64 << 5)) | 0x0c;
+        let m3 = MockKsm::new([0, 0], 0, false, false, false, 0x0c, wrong);
+        eqs!(m3.run(6, desc) => Err(wrong), m3.direct_writes.get() => 1, m3.run_sets.get() => 0);
+
+        /* 4. High qid >= 64 with stuck KSM_RUNNING bounds poll to KSM_RUN_CLEAR_POLL_US. */
+        let m4 = MockKsm::new([0, 1u64 << 6], 0, true, true, true, 0x0c, 0);
+        checks!(m4.run(70, desc).is_ok());
+        eqs!(
+            m4.clear_hi.get() => 1u64 << 6,
+            m4.delays.get() => fw::KSM_RUN_CLEAR_POLL_US,
+            m4.barriers.get() => 2,
+            m4.run_sets.get() => 0,
         );
     }
 }

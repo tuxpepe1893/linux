@@ -11,7 +11,10 @@ use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
-use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
+use kernel::time::{
+    delay::{fsleep, udelay},
+    Delta, Instant, Monotonic,
+};
 
 use crate::abi::{
     self, put_u32, put_u64, AbiProfile, FwDevctlRec, FwEventRecord, FwRingState, SksmWorkSlot,
@@ -58,7 +61,76 @@ fn qid_mask(qid: u32) -> (u64, u64) {
     if qid < 64 { (bit, 0) } else { (0, bit) }
 }
 #[inline(always)]
-fn ksm_prio_term(prio: u8) -> u64 { (3u64 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54) }
+const fn ksm_prio_term(prio: u8) -> u64 { (3u64 * (4 - (prio as u64)) + 0x3fe).wrapping_shl(54) }
+/// 32-byte-aligned kick GVA mask in `KSM_SLOT_DESCRIPTOR` (bits `[42:5]`).
+pub(crate) const KSM_SLOT_ADDRESS_MASK: u64 = 0x0000_07ff_ffff_ffe0;
+/// Hardware-maintained slot state bits `[4:0]` in `KSM_SLOT_DESCRIPTOR`,
+/// excluded from software writes by [`KSM_SLOT_ADDRESS_MASK`].
+pub(crate) const KSM_SLOT_STATE_MASK: u64 = 0x1f;
+/// Bounded poll budget (in microseconds) waiting for `KSM_RUNNING` to clear
+/// after `KSM_RUN_CLEAR` before rewriting `KSM_SLOT_DESCRIPTOR`.
+pub(crate) const KSM_RUN_CLEAR_POLL_US: u32 = 100;
+
+/// Encodes software-defined bits `[63:5]` (`dm`, `prio`, `kick_gva`) of a
+/// `KSM_SLOT_DESCRIPTOR` register word.
+#[inline]
+pub(crate) const fn ksm_slot_descriptor(kick_gva: u64, dm: u64, prio: u8) -> u64 {
+    ((dm + 1) << 60) | kick_gva | ksm_prio_term(prio)
+}
+
+/// Returns whether a `KSM_SLOT_DESCRIPTOR` readback matches `expected` across
+/// all software-defined bits `[63:5]` (`dm`, `prio`, `kick_gva`), masking out
+/// hardware-maintained slot state bits `[4:0]`.
+#[inline]
+pub(crate) const fn ksm_slot_descriptor_matches(expected: u64, readback: u64) -> bool {
+    (readback & !KSM_SLOT_STATE_MASK) == expected
+}
+
+/// Programs a KSM queue slot descriptor through the mailbox with direct fallback.
+/// Returns `Ok(())` once `KSM_SLOT_DESCRIPTOR` matches on `[63:5]`, or
+/// `Err(readback)` if neither path accepted the descriptor.
+pub(crate) fn ksm_program_slot_descriptor(
+    qid: u32, descriptor: u64, mut read64: impl FnMut(usize) -> u64,
+    mut write64: impl FnMut(usize, u64), mut barrier: impl FnMut(), mut delay_us: impl FnMut(),
+) -> core::result::Result<(), u64> {
+    let tag = |reg: u64| reg | regs::KSM_MAILBOX_FLAGS | (u64::from(qid) << 43);
+    let bit = 1u64 << (qid & 63);
+    let (low, high) = qid_mask(qid);
+    let running = regs::KSM_RUNNING[usize::from(qid >= 64)];
+    if (read64(running) & bit) != 0 {
+        write64(regs::KSM_RUN_CLEAR + 8, high);
+        write64(regs::KSM_RUN_CLEAR, low);
+        barrier();
+        for _ in 0..KSM_RUN_CLEAR_POLL_US {
+            if (read64(running) & bit) == 0 {
+                break;
+            }
+            delay_us();
+        }
+    }
+    write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_DESCRIPTOR));
+    write64(regs::KSM_MAILBOX_DATA, descriptor);
+    write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_TIMESTAMP));
+    let _ = read64(regs::KSM_MAILBOX_DATA);
+    write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_DESCRIPTOR));
+    let mut readback = read64(regs::KSM_MAILBOX_DATA);
+    if !ksm_slot_descriptor_matches(descriptor, readback) {
+        write64(regs::KSM_SELECT, u64::from(qid));
+        write64(regs::KSM_SLOT_DESCRIPTOR as usize, descriptor);
+        readback = read64(regs::KSM_SLOT_DESCRIPTOR as usize);
+    }
+    if !ksm_slot_descriptor_matches(descriptor, readback) {
+        return Err(readback);
+    }
+    if (read64(running) & bit) == 0 {
+        write64(regs::KSM_RUN_SET + 8, high);
+        write64(regs::KSM_RUN_SET, low);
+    }
+    write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_TIMESTAMP));
+    let _ = read64(regs::KSM_MAILBOX_DATA);
+    barrier();
+    Ok(())
+}
 /// # Safety
 /// `p` is valid for a volatile 32-bit read.
 #[inline(always)]
@@ -4151,7 +4223,7 @@ impl FeedDetector {
     pub(crate) fn begin_shutdown(&self) { self.stopping.store(true, Ordering::Release); }
 }
 
-extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _size: usize) {
+extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, crashlog: *const c_void, size: usize) {
     if cookie.is_null() { return; }
     // SAFETY: `cookie` is a heap-allocated `RtkitCookie` valid until `apple_rtkit_free`.
     let c = unsafe { &*(cookie as *const RtkitCookie) };
@@ -4167,6 +4239,16 @@ extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _s
         }
         fw.abort_all_slots(EIO);
     }
+    if let Some(dev) = fw.dev() {
+        let role = if c.is_secondary { "secondary" } else { "primary" };
+        if crashlog.is_null() || size == 0 {
+            dev_err!(dev, "GPU firmware ({}) left no readable crash log\n", role);
+        } else {
+            dev_err!(dev, "GPU firmware ({}) crash log: {} bytes\n", role, size);
+        }
+    }
+    /* Only once every fence is signalled: this allocates, and reclaim may wait for a fence. */
+    shim::save_crash_log(fw.raw_dev, crashlog, size);
 }
 
 extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool {
@@ -5421,6 +5503,8 @@ pub(crate) struct Firmware {
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     #[pin]
     clpc_set_lock: Mutex<()>,
+    #[pin]
+    m5_effort: SpinLockIrq<power::M5Effort>,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
@@ -6140,6 +6224,7 @@ impl Firmware {
                 m5_hist_count: AtomicU64::new(0),
                 clpc_ctx <- new_spinlock_irq!(None),
                 clpc_set_lock <- new_mutex!(()),
+                m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
@@ -7008,10 +7093,10 @@ impl Firmware {
         rt.vm_idle_trylock(vm_uid)
     }
 
-    pub(crate) fn drain_tier3_timestamps_trylock(&self) {
+    pub(crate) fn take_tier3_timestamps_trylock(&self, into: &mut crate::fence::TsDropList) {
         let rt = self.tier3.try_lock().and_then(|g| g.clone());
         if let Some(rt) = rt {
-            rt.drain_retired_ts();
+            rt.take_retired_ts(into);
         }
     }
 
@@ -8854,7 +8939,7 @@ impl Firmware {
 
     #[inline]
     fn note_m5_thermal_activity(&self) {
-        if !self.spec.is_m5_family() || self.spec.is_j813_forms() || !self.is_healthy() { return; }
+        if !self.spec.has_m5_thermal_governor() || !self.is_healthy() { return; }
         self.m5_thermal_active.store(true, Ordering::Relaxed);
         if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
             shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
@@ -9161,7 +9246,7 @@ impl Firmware {
     }
 
     fn run_m5_thermal_tick(&self) {
-        if !self.spec.is_m5_family() || self.spec.is_j813_forms() { return; }
+        if !self.spec.has_m5_thermal_governor() { return; }
         if !self.is_healthy() {
             self.m5_thermal_armed.store(false, Ordering::Release);
             self.release_m5_thermal_outputs();
@@ -9180,15 +9265,20 @@ impl Firmware {
         let last = self.m5_thermal_last_activity_ns.load(Ordering::Relaxed);
         let idle = last == 0 || now_ns.saturating_sub(last) >= M5_THERMAL_IDLE_NS;
         // SAFETY: `pol` is 0x4000 bytes (`0x88 + 4`) and coherent WB `bundle` is 0x34000 bytes
-        // (`0x5380 + 0xad4 + 4 <= 0x34000`).
+        // (`0x5380 + 0xad4 + 4 <= 0x34000`). Invalidate the Region C cache line before sampling.
         let (live_budget, power_mw, clamped) = unsafe {
+            shim::flush_inval_range(pol.add(M5_REGION_C_POWER_BUDGET & !63), 64);
             let live_budget = u32::from_le(core::ptr::read_volatile(
                 pol.add(M5_REGION_C_POWER_BUDGET).cast::<u32>(),
             ));
             let base = bundle.add(M5_BUNDLE_POLICY_OFF);
-            let power_mw = u32::from_le(core::ptr::read_volatile(
-                base.add(M5_POLICY_GPU_POWER).cast::<u32>(),
-            ));
+            let power_mw = if self.spec.has_m5_policy_gpu_power() {
+                u32::from_le(core::ptr::read_volatile(
+                    base.add(M5_POLICY_GPU_POWER).cast::<u32>(),
+                ))
+            } else {
+                0
+            };
             let mask = u32::from_le(core::ptr::read_volatile(
                 base.add(M5_POLICY_LIMITER_MASK).cast::<u32>(),
             ));
@@ -9253,7 +9343,7 @@ impl Firmware {
     }
 
     fn stop_m5_thermal(&self) {
-        if !self.spec.is_m5_family() || self.spec.is_j813_forms() { return; }
+        if !self.spec.has_m5_thermal_governor() { return; }
         shim::delayed_work_cancel(self.m5_thermal_work());
         self.m5_thermal_active.store(false, Ordering::Release);
         self.m5_thermal_armed.store(false, Ordering::Release);
@@ -10256,9 +10346,10 @@ impl Firmware {
         };
         if let Some(prev) = prev {
             shim::clpc_set_power_mw(prev.raw(), 0);
-            shim::clpc_set_effort(prev.raw(), core::ptr::null_mut());
+            shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false);
             shim::clpc_quiesce(prev.raw());
         }
+        self.m5_effort.lock().reset();
         self.restore_clpc_effort();
         if next_raw != 0 { self.clpc_raw.store(next_raw, Ordering::Release); }
     }
@@ -10275,7 +10366,7 @@ impl Firmware {
                         } else { 0xe4 };
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(effort_off) };
-                    shim::clpc_set_effort(cur.raw(), effort_ptr);
+                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.is_m5_family());
                 }
             }
         }
@@ -10380,13 +10471,31 @@ impl Firmware {
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
     }
 
+    fn m5_desired_effort(&self) -> (u32, u64) {
+        if !self.spec.is_m5_family() {
+            return (power::FULL_EFFORT, 0);
+        }
+        let now = crate::fence::now_ns();
+        let bound = self.feed.bound(now);
+        let waiters = shim::out_waiters();
+        let compute_waiters = shim::out_compute_waiters();
+        let mut st = self.m5_effort.lock();
+        st.note_bound(bound);
+        st.note_waiters(now, waiters);
+        st.note_compute_waiters(now, compute_waiters);
+        (power::m5_submission_effort(true, &st), waiters.1)
+    }
+
     #[inline]
     pub(crate) fn poke_clpc(&self) {
         self.sksm_clpc_busy_publish();
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
-            if !raw.is_null() { shim::clpc_poke(raw); }
+            if !raw.is_null() {
+                let (effort, seen_waits) = self.m5_desired_effort();
+                shim::clpc_poke_effort(raw, effort, seen_waits);
+            }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
         self.note_m5_thermal_activity();
@@ -10457,19 +10566,13 @@ impl Firmware {
     pub(crate) fn sksm_register_ksm_queue_mailbox(
         &self, qid: u32, kick_gva: u64, dm: u64, prio: u8,
     ) -> Result {
-        const ADDRESS_MASK: u64 = 0x0000_07ff_ffff_ffe0;
-        if qid >= MAX_QIDS || prio >= 4 || dm > 2 || (kick_gva & !ADDRESS_MASK) != 0 {
+        if qid >= MAX_QIDS || prio >= 4 || dm > 2 || (kick_gva & !KSM_SLOT_ADDRESS_MASK) != 0 {
             return Err(EINVAL);
         }
         if self.sgx_base.is_null() || self.sgx_size < (regs::KSM_RUN_CLEAR + 16) as u64 {
             return Err(ENODEV);
         }
-        let term = (3 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54);
-        let descriptor = ((dm + 1) << 60) | kick_gva | term;
-        let tag = |reg: u64| reg | regs::KSM_MAILBOX_FLAGS | (u64::from(qid) << 43);
-        let bit = 1u64 << (qid & 63);
-        let (low, high) = if qid < 64 { (bit, 0) } else { (0, bit) };
-        let running = regs::KSM_RUNNING[usize::from(qid >= 64)];
+        let descriptor = ksm_slot_descriptor(kick_gva, dm, prio);
         let _tx = self.sksm_tx.lock();
         // SAFETY: `sgx_base` is non-null and `sgx_size >= KSM_RUN_CLEAR + 16` covers all
         // KSM mailbox/select/running/run-set/run-clear 64-bit registers (`<= 0x21088`).
@@ -10480,22 +10583,9 @@ impl Firmware {
         let write64 = |off: usize, val: u64| unsafe {
             core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val.to_le());
         };
-        if (read64(running) & bit) != 0 {
-            write64(regs::KSM_RUN_CLEAR + 8, high);
-            write64(regs::KSM_RUN_CLEAR, low);
-        }
-        write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_DESCRIPTOR));
-        write64(regs::KSM_MAILBOX_DATA, descriptor);
-        write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_TIMESTAMP));
-        let _ = read64(regs::KSM_MAILBOX_DATA);
-        write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_DESCRIPTOR));
-        let mut readback = read64(regs::KSM_MAILBOX_DATA);
-        if readback != descriptor {
-            write64(regs::KSM_SELECT, u64::from(qid));
-            write64(regs::KSM_SLOT_DESCRIPTOR as usize, descriptor);
-            readback = read64(regs::KSM_SLOT_DESCRIPTOR as usize);
-        }
-        if readback != descriptor {
+        if let Err(readback) = ksm_program_slot_descriptor(
+            qid, descriptor, read64, write64, shim::dsb_sy, || udelay(Delta::from_micros(1)),
+        ) {
             if let Some(dev) = self.dev() {
                 dev_err!(
                     dev, "KSM queue {} slot descriptor {:#x} did not take (reads {:#x})\n",
@@ -10504,13 +10594,6 @@ impl Firmware {
             }
             return Err(EIO);
         }
-        if (read64(running) & bit) == 0 {
-            write64(regs::KSM_RUN_SET + 8, high);
-            write64(regs::KSM_RUN_SET, low);
-        }
-        write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_TIMESTAMP));
-        let _ = read64(regs::KSM_MAILBOX_DATA);
-        shim::dsb_sy();
         Ok(())
     }
 
@@ -13973,9 +14056,10 @@ impl Firmware {
             self.release_m5_gating_hold();
         }
         self.stop_m5_thermal();
+        self.m5_effort.lock().reset();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
-            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut());
+            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
         }
     }
 
