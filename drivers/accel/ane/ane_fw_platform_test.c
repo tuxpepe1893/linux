@@ -187,6 +187,8 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity,
+			   "H15 T6030 27.2 26B123 (iBoot-filled ranges zeroed)");
 	KUNIT_ASSERT_NOT_NULL(test, p->h16_profiles[0].preload);
 	KUNIT_EXPECT_MEMEQ(test, p->h16_profiles[0].preload,
 			   &ane_h16_preload_26b123_t6030,
