@@ -172,6 +172,7 @@
 #define GL2_PT_FEAT_GXF_STICKY_LOCK	(_GL2_PT_ULL(1) << 31)
 #define GL2_PT_FEAT_SEP_MBOX		(_GL2_PT_ULL(1) << 32)
 #define GL2_PT_FEAT_FTPM_NV		(_GL2_PT_ULL(1) << 33)
+#define GL2_PT_FEAT_DIAG_NO_EAGAIN	(_GL2_PT_ULL(1) << 34)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -749,6 +750,7 @@ struct apple_gl2_ptmon_kstats {
 	u64 total_calls;
 	u64 total_errors;
 	u64 dma_eagain_retries;
+	u64 cmpxchg_eagain_retries;
 };
 
 struct apple_gl2_ptmon_refusal {
