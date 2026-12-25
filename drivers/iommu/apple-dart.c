@@ -366,6 +366,7 @@ struct apple_dart_fw_tree {
  * @locked: indicates if this DART is locked
  * @sid2group: maps stream ids to iommu_groups
  * @sid_users: number of grouped devices currently referencing each stream id
+ * @sid2dev: maps stream ids to the first device probed on them
  * @iommu: iommu core device
  */
 #define APPLE_DART_GAPF_PROTECT BIT(4)
@@ -657,6 +658,8 @@ struct apple_dart {
 
 	struct iommu_group *sid2group[DART_MAX_STREAMS];
 	unsigned int sid_users[DART_MAX_STREAMS];
+	/* The device a fault message names for a stream, protected by @lock */
+	struct device *sid2dev[DART_MAX_STREAMS];
 	struct iommu_device iommu;
 
 	u32 save_tcr[DART_MAX_STREAMS];
@@ -5256,6 +5259,29 @@ static u32 apple_dart_consumer_link_flags(struct device *dev,
 	return flags;
 }
 
+/*
+ * Remember @dev for the fault messages of its streams, or forget it. The first
+ * device on a stream stands for all that share it.
+ */
+static void apple_dart_name_streams(struct apple_dart_master_cfg *cfg,
+				    struct device *dev, bool add)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i, sid;
+
+	for_each_stream_map(i, cfg, stream_map) {
+		struct apple_dart *dart = stream_map->dart;
+
+		guard(spinlock_irqsave)(&dart->lock);
+		for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
+			if (add && !dart->sid2dev[sid])
+				dart->sid2dev[sid] = dev;
+			else if (!add && dart->sid2dev[sid] == dev)
+				dart->sid2dev[sid] = NULL;
+		}
+	}
+}
+
 static struct iommu_device *apple_dart_probe_device(struct device *dev)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
@@ -5303,6 +5329,7 @@ static struct iommu_device *apple_dart_probe_device(struct device *dev)
 		}
 	}
 
+	apple_dart_name_streams(cfg, dev, true);
 	return &cfg->stream_maps[0].dart->iommu;
 
 err_free_cfg:
@@ -5320,6 +5347,7 @@ static void apple_dart_release_device(struct device *dev)
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
 	bool grouped = dev->iommu_group != NULL;
 
+	apple_dart_name_streams(cfg, dev, false);
 	for_each_stream_map(j, cfg, stream_map) {
 		struct apple_dart *dart = stream_map->dart;
 		struct apple_dart_stream_map release_map = { .dart = dart };
@@ -7078,6 +7106,23 @@ static const struct iommu_ops apple_dart_iommu_ops = {
 	}
 };
 
+#define DART_CLIENT_NAME_LEN 48
+
+/*
+ * The name of the device behind stream @sid, for a fault message. A stream only
+ * firmware uses, or one whose device is gone, has none.
+ */
+static const char *apple_dart_client_name(struct apple_dart *dart, unsigned int sid,
+					  char name[DART_CLIENT_NAME_LEN])
+{
+	struct device *dev;
+
+	guard(spinlock_irqsave)(&dart->lock);
+	dev = sid < DART_MAX_STREAMS ? dart->sid2dev[sid] : NULL;
+	strscpy(name, dev ? dev_name(dev) : "none", DART_CLIENT_NAME_LEN);
+	return name;
+}
+
 static irqreturn_t apple_dart_t8020_irq(int irq, void *dev)
 {
 	struct apple_dart *dart = dev;
@@ -7088,6 +7133,7 @@ static irqreturn_t apple_dart_t8020_irq(int irq, void *dev)
 	u32 addr_hi = apple_dart_readl(dart, DART_T8020_ERROR_ADDR_HI);
 	u64 addr = addr_lo | (((u64)addr_hi) << 32);
 	u8 stream_idx = FIELD_GET(DART_T8020_ERROR_STREAM, error);
+	char client[DART_CLIENT_NAME_LEN];
 
 	if (!(error & DART_T8020_ERROR_FLAG))
 		return IRQ_NONE;
@@ -7108,8 +7154,9 @@ static irqreturn_t apple_dart_t8020_irq(int irq, void *dev)
 
 	dev_err_ratelimited(
 		dart->dev,
-		"translation fault: status:0x%x stream:%d code:0x%x (%s) at 0x%llx",
-		error, stream_idx, error_code, fault_name, addr);
+		"translation fault: status:0x%x stream:%d code:0x%x (%s) at 0x%llx, device %s\n",
+		error, stream_idx, error_code, fault_name, addr,
+		apple_dart_client_name(dart, stream_idx, client));
 
 	apple_dart_writel(dart, error, DART_T8020_ERROR);
 	return IRQ_HANDLED;
@@ -7125,6 +7172,7 @@ static irqreturn_t apple_dart_t8110_legacy_irq(int irq, void *dev)
 	u32 addr_hi = apple_dart_readl(dart, DART_T8110_ERROR_ADDR_HI);
 	u64 addr = addr_lo | (((u64)addr_hi) << 32);
 	u8 stream_idx = FIELD_GET(DART_T8110_ERROR_STREAM, error);
+	char client[DART_CLIENT_NAME_LEN];
 
 	if (!(error & DART_T8110_ERROR_FLAG))
 		return IRQ_NONE;
@@ -7147,8 +7195,9 @@ static irqreturn_t apple_dart_t8110_legacy_irq(int irq, void *dev)
 
 	dev_err_ratelimited(
 		dart->dev,
-		"translation fault: status:0x%x stream:%d code:0x%x (%s) at 0x%llx",
-		error, stream_idx, error_code, fault_name, addr);
+		"translation fault: status:0x%x stream:%d code:0x%x (%s) at 0x%llx, device %s\n",
+		error, stream_idx, error_code, fault_name, addr,
+		apple_dart_client_name(dart, stream_idx, client));
 
 	apple_dart_writel(dart, error, DART_T8110_ERROR);
 	for (int i = 0; i < BITS_TO_U32(dart->num_streams); i++)
@@ -7244,6 +7293,7 @@ static irqreturn_t apple_dart_t8110_v2_irq(int irq, void *dev)
 
 		for_each_set_bit(bit, &bits, 32) {
 			unsigned int sid = i * 32 + bit;
+			char client[DART_CLIENT_NAME_LEN];
 			u32 status;
 			u64 addr;
 
@@ -7258,12 +7308,13 @@ static irqreturn_t apple_dart_t8110_v2_irq(int irq, void *dev)
 					  DART_T8110_EXCEPTION_ADDR_HI(sid)) << 32;
 
 			dev_err_ratelimited(dart->dev,
-					    "translation fault: SID:%u %s %s at %#llx (status %#010x)\n",
+					    "translation fault: SID:%u %s %s at %#llx (status %#010x), device %s\n",
 					    sid,
 					    status & DART_T8110_ERR_SID_STATUS_WRITE ?
 						    "write" : "read",
 						    apple_dart_t8110_v2_fault_name(status),
-						    addr, status);
+						    addr, status,
+						    apple_dart_client_name(dart, sid, client));
 		}
 
 		/*
@@ -7327,6 +7378,7 @@ static irqreturn_t apple_dart_dcp_irq(struct apple_dart *dart)
 	u32 addr_hi = readl(dart->regs + DART_T8110_ERROR_ADDR_HI);
 	u64 addr = addr_lo | (((u64)addr_hi) << 32);
 	u8 stream_idx = FIELD_GET(DART_T8110_ERROR_STREAM, error);
+	char client[DART_CLIENT_NAME_LEN];
 
 	if (!(error & DART_T8110_ERROR_FLAG))
 		return IRQ_NONE;
@@ -7359,8 +7411,9 @@ static irqreturn_t apple_dart_dcp_irq(struct apple_dart *dart)
 		fault_name = "unknown";
 
 	dev_err_ratelimited(dart->dev,
-		"translation fault: status:0x%x stream:%d code:0x%x (%s) at 0x%llx",
-		error, stream_idx, error_code, fault_name, addr);
+		"translation fault: status:0x%x stream:%d code:0x%x (%s) at 0x%llx, device %s\n",
+		error, stream_idx, error_code, fault_name, addr,
+		apple_dart_client_name(dart, stream_idx, client));
 
 	apple_dart_writel_addr(dart, error, dart->regs + DART_T8110_ERROR);
 	apple_dart_writel_addr(dart, BIT(stream_idx), dart->regs + DART_T8110_ERROR_STREAMS);
