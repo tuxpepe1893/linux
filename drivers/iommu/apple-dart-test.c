@@ -5287,6 +5287,78 @@ static int apple_dart_gl2_stub_map_pages(struct io_pgtable_ops *ops,
 	return 0;
 }
 
+#ifdef APPLE_DART_KUNIT_VIRT_CALLERS
+struct apple_dart_test_flush_args {
+	unsigned int calls;
+	bool range;
+	bool retiring;
+	bool skip_wake;
+};
+
+static void apple_dart_test_record_flush(bool range, bool retiring, bool skip_wake)
+{
+	struct apple_dart_test_flush_args *args = kunit_get_current_test()->priv;
+
+	args->calls++;
+	args->range = range;
+	args->retiring = retiring;
+	args->skip_wake = skip_wake;
+}
+
+/* No attached stream. The real callbacks visit the helper, then return cleanly. */
+static void apple_dart_test_gl2_retire_callers(struct kunit *test)
+{
+	const struct iommu_domain_ops *ops = apple_dart_iommu_ops.default_domain_ops;
+	struct iommu_iotlb_gather gather = { .start = 0, .end = SZ_16K - 1 };
+	struct apple_dart_test_flush_args args = {};
+	struct apple_dart_domain *domain;
+	struct io_pgtable *iop;
+
+	if (!of_machine_is_compatible("linux,dummy-virt") ||
+	    apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "private ARM64 QEMU virt guest only");
+
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	iop = kunit_kzalloc(test, sizeof(*iop), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, iop);
+	domain->pgtbl_ops = &iop->ops;
+	KUNIT_ASSERT_NULL(test, domain->stream_maps[0].dart);
+	KUNIT_ASSERT_NULL(test, domain->dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_ASSERT_NOT_NULL(test, ops->flush_iotlb_all);
+	KUNIT_ASSERT_NOT_NULL(test, ops->iotlb_sync);
+
+	test->priv = &args;
+	kunit_activate_static_stub(test, apple_dart_kunit_note_flush, apple_dart_test_record_flush);
+
+	domain->domain.type = IOMMU_DOMAIN_DMA;
+	ops->flush_iotlb_all(&domain->domain);
+	KUNIT_EXPECT_EQ(test, args.calls, 1U);
+	KUNIT_EXPECT_FALSE(test, args.range);
+	KUNIT_EXPECT_FALSE(test, args.retiring);
+	KUNIT_EXPECT_TRUE(test, args.skip_wake);
+
+	domain->domain.type = IOMMU_DOMAIN_DMA_FQ;
+	ops->flush_iotlb_all(&domain->domain);
+	KUNIT_EXPECT_EQ(test, args.calls, 2U);
+	KUNIT_EXPECT_FALSE(test, args.range);
+	KUNIT_EXPECT_TRUE(test, args.retiring);
+	KUNIT_EXPECT_FALSE(test, args.skip_wake);
+
+	domain->domain.type = IOMMU_DOMAIN_DMA;
+	ops->iotlb_sync(&domain->domain, &gather);
+	KUNIT_EXPECT_EQ(test, args.calls, 3U);
+	KUNIT_EXPECT_TRUE(test, args.range);
+	KUNIT_EXPECT_TRUE(test, args.retiring);
+	KUNIT_EXPECT_FALSE(test, args.skip_wake);
+	KUNIT_EXPECT_FALSE(test, domain->retire_failed);
+
+	kunit_deactivate_static_stub(test, apple_dart_kunit_note_flush);
+	test->priv = NULL;
+}
+#endif
+
 static void apple_dart_test_gl2_dma_mediation(struct kunit *test)
 {
 	struct apple_dart_gl2_mock mock = { .blocked_pa = 0x100080000ULL };
@@ -6417,6 +6489,9 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_gl2_resume_clear_retry),
 	KUNIT_CASE(apple_dart_test_gl2_dma_mediation),
 	KUNIT_CASE(apple_dart_test_gl2_release_shared_sid),
+#ifdef APPLE_DART_KUNIT_VIRT_CALLERS
+	KUNIT_CASE(apple_dart_test_gl2_retire_callers),
+#endif
 #endif
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_range),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_policy),

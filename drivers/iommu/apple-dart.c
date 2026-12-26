@@ -3589,6 +3589,16 @@ static void apple_dart_retire_check(struct apple_dart_domain *domain,
 		apple_dart_retire_stuck(retire->stuck, retire->err);
 }
 
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST) && defined(CONFIG_ARM64) && \
+	IS_ENABLED(CONFIG_APPLE_GL2_DMA_MEDIATION) && !defined(CONFIG_ARM64_APPLE_GL2_PTMON)
+#define APPLE_DART_KUNIT_VIRT_CALLERS
+/* Pass values only. No driver operation can be redirected by this observer. */
+static void apple_dart_kunit_note_flush(bool range, bool retiring, bool skip_wake)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_kunit_note_flush, range, retiring, skip_wake);
+}
+#endif
+
 /*
  * @retire, for a flush whose caller frees what was unmapped: a DART that fails
  * to publish or invalidate has its streams stopped, or is stuck. See
@@ -3608,6 +3618,9 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 	int i, j, ret, published, gate, err = 0;
 	u64 start, end;
 
+#ifdef APPLE_DART_KUNIT_VIRT_CALLERS
+	apple_dart_kunit_note_flush(range, !!retire, skip_wake);
+#endif
 	if (domain->dcp)
 		return apple_dart_dcp_domain_flush(domain);
 	cfg = &io_pgtable_ops_to_pgtable(domain->pgtbl_ops)->cfg;
