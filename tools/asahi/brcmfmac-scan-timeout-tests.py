@@ -40,6 +40,13 @@ typedef int32_t s32;
 #define NL80211_BAND_6GHZ 2
 #define U32_MAX UINT32_MAX
 #define clamp_t(t,v,lo,hi) ((t)(v)<(lo)?(lo):((t)(v)>(hi)?(hi):(t)(v)))
+#define min_t(t,x,y) ((t)(x)<(t)(y)?(t)(x):(t)(y))
+#define READ_ONCE(x) (x)
+#define BRCMF_VIF_STATUS_CONNECTED 1
+#define NL80211_IFTYPE_STATION 2
+#define BRCM_CC_4388_CHIP_ID 0x4388
+#define wiphy_dbg(w,...) do { (void)(w); if (0) printf(__VA_ARGS__); } while (0)
+static unsigned int brcmf_awdl_escan_extra_ms;
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define BRCMF_SCAN_STATUS_BUSY 0
 #define BRCMF_SCAN_STATUS_ABORT 1
@@ -55,18 +62,21 @@ typedef int32_t s32;
 /* WEDGE_DEFINE */
 #define GFP_KERNEL 0
 struct brcmf_cfg80211_info;
-struct wireless_dev { int unused; };
-struct cfg80211_scan_request { struct wireless_dev *wdev; u32 n_channels; int n_ssids; const void *ie; int ie_len; };
+struct wireless_dev { int iftype; };
+struct cfg80211_scan_request { struct wireless_dev *wdev; u32 n_channels; int n_ssids; const void *ie; int ie_len; u32 flags; };
 struct ieee80211_supported_band { int n_channels; };
 struct wiphy { struct ieee80211_supported_band *bands[3]; struct brcmf_cfg80211_info *cfg; };
-struct brcmf_pub { struct brcmf_cfg80211_info *config; };
-struct brcmf_if { struct brcmf_pub *drvr; int id; };
+struct brcmf_bus { u32 chip, chiprev; };
+struct brcmf_pub { struct brcmf_cfg80211_info *config; struct brcmf_bus *bus_if; bool awdl; };
+static bool brcmf_has_awdl_interface(struct brcmf_pub *d) { return d->awdl; }
+struct brcmf_if { struct brcmf_pub *drvr; int id; int ifidx; bool is_awdl; };
 struct brcmf_cfg80211_vif { struct wireless_dev wdev; unsigned long sme_state; struct brcmf_if *ifp; bool up; };
 struct timer_list { unsigned long expires; unsigned calls; };
 typedef int (*run_fn)(struct brcmf_cfg80211_info *,struct brcmf_if *,struct cfg80211_scan_request *);
 struct brcmf_cfg80211_info { struct brcmf_pub *pub; unsigned long scan_status; struct cfg80211_scan_request *scan_request; struct {run_fn run;} escan_info; struct {struct {struct brcmf_cfg80211_vif *vif;} bss_idx[2];} p2p; struct timer_list escan_timeout; u32 int_escan_map; bool scan_busy_deferred; };
 /* The idle predicate decides whether a busy refusal is a wedge, not a timeout. */
-static bool brcmf_wedge_idle(struct brcmf_cfg80211_info *c) {(void)c;return false;}
+static bool idle;
+static bool brcmf_wedge_idle(struct brcmf_cfg80211_info *c) {(void)c;return idle;}
 static struct brcmf_cfg80211_info *wiphy_to_cfg(struct wiphy *w) {return w->cfg;}
 static bool check_vif_up(struct brcmf_cfg80211_vif *v) {return v->up;}
 static bool test_bit(int b,unsigned long *p) {return (*p>>b)&1;}
@@ -93,6 +103,7 @@ static void *kunit_kzalloc(struct kunit *test,size_t size,int flags) {(void)test
 MAIN = r'''
 static struct brcmf_cfg80211_info cfg;
 static struct brcmf_pub pub;
+static struct brcmf_bus bus;
 static struct brcmf_if ifp,primary;
 static struct brcmf_cfg80211_vif vif,primary_vif;
 static struct wiphy wiphy;
@@ -100,6 +111,8 @@ static struct cfg80211_scan_request request;
 static void reset(void) {
  memset(&cfg,0,sizeof(cfg));memset(&pub,0,sizeof(pub));memset(&vif,0,sizeof(vif));memset(&wiphy,0,sizeof(wiphy));memset(&request,0,sizeof(request));
  pub.config=&cfg;cfg.pub=&pub;ifp=(struct brcmf_if){.drvr=&pub,.id=1};primary=(struct brcmf_if){.drvr=&pub,.id=2};
+ bus=(struct brcmf_bus){.chip=BRCM_CC_4388_CHIP_ID,.chiprev=6};pub.bus_if=&bus;
+ brcmf_awdl_escan_extra_ms=0;idle=false;vif.wdev.iftype=NL80211_IFTYPE_STATION;
  vif.up=true;vif.ifp=&ifp;primary_vif.up=true;primary_vif.ifp=&primary;request.wdev=&vif.wdev;wiphy.cfg=&cfg;
  prep_error=ie_error=firmware_error=firmware_calls=abort_calls=0;use_p2p=change_count=false;
 }
@@ -135,6 +148,44 @@ int main(void) {
  assert(brcmf_start_internal_escan(&ifp,7,&request)==0);assert(abort_calls==1);assert(cfg.int_escan_map==7);assert(cfg.escan_timeout.calls==0);controls++;
  reset();request.n_channels=97;firmware_error=-EIO;
  assert(brcmf_start_internal_escan(&ifp,7,&request)==-EIO);assert(!test_bit(0,&cfg.scan_status));assert(cfg.escan_timeout.calls==0);controls++;
+ /* Only associated BCM4388/6 primary STAs sharing AWDL may opt in. */
+ for (int k=0;k<15;k++) {
+  reset();request.n_channels=66;pub.awdl=true;set_bit(BRCMF_VIF_STATUS_CONNECTED,&vif.sme_state);
+  brcmf_awdl_escan_extra_ms=10000;
+  unsigned want=16840;
+  switch (k) {
+  case 0: want=26840;break;
+  case 1: brcmf_awdl_escan_extra_ms=0;break;
+  case 2: pub.awdl=false;break;
+  case 3: bus.chip=0x4387;break;
+  case 4: bus.chiprev=5;break;
+  case 5: vif.sme_state=0;break;
+  case 6: vif.wdev.iftype=1;break;
+  case 7: ifp.ifidx=1;break;
+  case 8: ifp.is_awdl=true;break;
+  case 9: use_p2p=true;want=10000;break;
+  case 10: request.n_channels=1;want=10000;break;
+  case 11: request.n_channels=97;want=30000;break;
+  case 12: request.n_channels=233;want=56920;break;
+  case 13: brcmf_awdl_escan_extra_ms=UINT32_MAX;want=26840;break;
+  case 14: brcmf_awdl_escan_extra_ms=750;want=17590;break;
+  }
+  u32 n=request.n_channels;
+  assert(brcmf_cfg80211_scan(&wiphy,&request)==0);
+  assert(cfg.escan_timeout.calls==1 && cfg.escan_timeout.expires==jiffies+want);
+  assert(request.n_channels==n && firmware_calls==1);controls++;
+ }
+ reset();request.n_channels=66;pub.awdl=true;brcmf_awdl_escan_extra_ms=10000;
+ firmware_error=-EBUSY;idle=true;
+ assert(brcmf_cfg80211_scan(&wiphy,&request)==0 && cfg.scan_busy_deferred);
+ assert(cfg.escan_timeout.expires==jiffies+BRCMF_WEDGE_BUSY_ABORT_MS);controls++;
+ reset();request.n_channels=66;pub.awdl=true;brcmf_awdl_escan_extra_ms=10000;
+ set_bit(BRCMF_VIF_STATUS_CONNECTED,&vif.sme_state);firmware_error=-EBUSY;
+ assert(brcmf_cfg80211_scan(&wiphy,&request)==-EBUSY);
+ assert(cfg.escan_timeout.calls==0 && !cfg.scan_request);controls++;
+ reset();request.n_channels=66;pub.awdl=true;brcmf_awdl_escan_extra_ms=10000;
+ set_bit(BRCMF_VIF_STATUS_CONNECTED,&vif.sme_state);
+ assert(brcmf_start_internal_escan(&ifp,7,&request)==0 && cfg.escan_timeout.calls==0);controls++;
  printf("PASS %u production scan/KUnit-body controls; firmware, clock and timer services mocked\n",controls);
 }
 '''
@@ -173,6 +224,7 @@ def main():
     variants['p2p-mutant'] = foreground.replace('cfg->escan_info.run == brcmf_run_escan ?', 'true ?') + '\n' + internal
     variants['timer-mutant'] = foreground.replace('msecs_to_jiffies(timeout)', 'msecs_to_jiffies(timeout ? BRCMF_ESCAN_TIMER_INTERVAL_MS : timeout)') + '\n' + internal
     variants['overflow-mutant'] = foreground + '\n' + internal
+    variants['awdl-mutant'] = foreground.replace('brcmf_has_awdl_interface(drvr))', 'true)') + '\n' + internal
     for name, body in variants.items():
         source = out / (name + '.c')
         selected_helper = helper.replace('u64 n_channels', 'u32 n_channels') if name == 'overflow-mutant' else helper

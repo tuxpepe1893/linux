@@ -89,6 +89,11 @@
 #define BRCMF_SCAN_CHANNEL_TIME		40
 #define BRCMF_SCAN_UNASSOC_TIME		40
 
+static unsigned int brcmf_awdl_escan_extra_ms;
+module_param_named(awdl_escan_extra_ms, brcmf_awdl_escan_extra_ms, uint, 0600);
+MODULE_PARM_DESC(awdl_escan_extra_ms,
+		 "BCM4388/6 associated STA with AWDL, extra scan watchdog time in ms (0 default, 10000 max)");
+
 #define BRCMF_ND_INFO_TIMEOUT		msecs_to_jiffies(2000)
 
 /*
@@ -1208,6 +1213,10 @@ s32 brcmf_notify_escan_complete(struct brcmf_cfg80211_info *cfg,
 	/* to this functon and might cause a double cfg80211_scan_done      */
 	scan_request = cfg->scan_request;
 	cfg->scan_request = NULL;
+	wiphy_dbg(cfg->wiphy,
+		  "brcmf-escan done requested=%d aborted=%d fw_abort=%d deferred=%d\n",
+		  !!scan_request, aborted, fw_abort,
+		  READ_ONCE(cfg->scan_busy_deferred));
 	WRITE_ONCE(cfg->scan_busy_deferred, false);
 
 	timer_delete_sync(&cfg->escan_timeout);
@@ -1700,7 +1709,7 @@ brcmf_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmf_cfg80211_vif *vif;
-	unsigned int timeout;
+	unsigned int extra, timeout;
 	s32 err = 0;
 
 	brcmf_dbg(TRACE, "Enter\n");
@@ -1750,10 +1759,33 @@ brcmf_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 	/* P2P supplies its own dwell policy; retain its existing timeout. */
 	timeout = cfg->escan_info.run == brcmf_run_escan ?
 		brcmf_scan_timeout_ms(wiphy, request) : BRCMF_ESCAN_TIMER_INTERVAL_MS;
+	/*
+	 * Distinguish a slow, accepted escan from a missing firmware reply.
+	 * Do not change channel selection, dwell, the P2P path or the timeout
+	 * of a deferred busy refusal. Leave the test disabled by default.
+	 */
+	extra = READ_ONCE(brcmf_awdl_escan_extra_ms);
+	if (extra && cfg->escan_info.run == brcmf_run_escan &&
+	    request->wdev == &vif->wdev &&
+	    request->wdev->iftype == NL80211_IFTYPE_STATION &&
+	    vif->ifp->ifidx == 0 && !vif->ifp->is_awdl &&
+	    drvr->bus_if->chip == BRCM_CC_4388_CHIP_ID &&
+	    drvr->bus_if->chiprev == 6 &&
+	    test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) &&
+	    brcmf_has_awdl_interface(drvr))
+		timeout = brcmf_awdl_scan_timeout_ms(timeout, extra);
+	wiphy_dbg(wiphy,
+		  "brcmf-escan start ifidx=%d sta=%d normal=%d awdl=%d channels=%u n_ssids=%d flags=%#x timeout_ms=%u\n",
+		  vif->ifp->ifidx, test_bit(BRCMF_VIF_STATUS_CONNECTED,
+					     &vif->sme_state),
+		  cfg->escan_info.run == brcmf_run_escan,
+		  brcmf_has_awdl_interface(drvr), request->n_channels,
+		  request->n_ssids, request->flags, timeout);
 	brcmf_dbg(SCAN, "scan timeout %u ms for %u channels\n",
 		  timeout, request->n_channels);
 
 	err = brcmf_do_escan(vif->ifp, request);
+	wiphy_dbg(wiphy, "brcmf-escan submission err=%d\n", err);
 	if (err == -EBUSY && cfg->escan_info.run == brcmf_run_escan &&
 	    brcmf_wedge_idle(cfg)) {
 		/*
@@ -4802,6 +4834,11 @@ brcmf_cfg80211_escan_handler(struct brcmf_if *ifp,
 
 	status = e->status;
 
+	/* Include abort events, even when the driver is ignoring a late one. */
+	wiphy_dbg(cfg->wiphy,
+		  "brcmf-escan event ifidx=%d status=%u reason=%u pending=%d busy=%d\n",
+		  ifp->ifidx, e->status, e->reason, !!READ_ONCE(cfg->scan_request),
+		  test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status));
 	if (status == BRCMF_E_STATUS_ABORT)
 		goto exit;
 
