@@ -20,6 +20,7 @@
 #include <linux/apple_gl2_ftpm.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
+#include <linux/bits.h>
 #include <linux/console.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
@@ -1143,6 +1144,44 @@ static void ptmon_record_refusal(u64 op, s64 rc, u64 a0, u64 a1, u64 a2)
 				a0, a1, a2);
 }
 
+#define PTMON_RETYPE_BUSY_FMT (KERN_ERR pr_fmt("RETYPE busy: pa=%#llx cause=%#llx request=%s%s\n"))
+
+/* RETYPE passes a level for page tables, but a role for NVMMU pages. */
+static const struct {
+	const char *name;
+	u8 levels;
+} ptmon_retype_types[] = {
+	[GL2_PT_FRAME_ORDINARY]		= { "ORDINARY" },
+	[GL2_PT_FRAME_PT]		= { "PT", GENMASK_U8(3, 0) },
+	[GL2_PT_FRAME_KERNEL_EXEC]	= { "KERNEL_EXEC" },
+	[GL2_PT_FRAME_MONITOR]		= { "MONITOR" },
+	[GL2_PT_FRAME_S2_PT]		= { "S2_PT", GENMASK_U8(3, 0) },
+	[GL2_PT_FRAME_USER_4K_PT]	= { "USER_4K_PT", GENMASK_U8(3, 0) },
+	[GL2_PT_FRAME_USER_64K_PT]	= { "USER_64K_PT", GENMASK_U8(3, 1) },
+	[GL2_PT_FRAME_DART_PT]		= { "DART_PT", GENMASK_U8(3, 1) },
+	[GL2_PT_FRAME_GPU_UAT_PT]	= { "GPU_UAT_PT", GENMASK_U8(2, 0) },
+	[GL2_PT_FRAME_NVMMU_TCB]	= { "NVMMU_TCB" },
+};
+
+static const char *ptmon_retype_name(u64 type)
+{
+	if (type >= ARRAY_SIZE(ptmon_retype_types) || !ptmon_retype_types[type].name)
+		return "UNKNOWN";
+
+	return ptmon_retype_types[type].name;
+}
+
+static const char *ptmon_retype_level(u64 type, u64 arg)
+{
+	static const char * const levels[] = { " level=0", " level=1", " level=2", " level=3" };
+
+	if (type >= ARRAY_SIZE(ptmon_retype_types) || arg >= ARRAY_SIZE(levels) ||
+	    !(ptmon_retype_types[type].levels & BIT(arg)))
+		return "";
+
+	return levels[arg];
+}
+
 struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 					  u64 a2, u64 a3, u64 a4)
 {
@@ -1191,8 +1230,9 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 				static DEFINE_RATELIMIT_STATE(busy_rs, 5 * HZ, 4);
 
 				if (__ratelimit(&busy_rs))
-					printk_deferred(KERN_ERR pr_fmt("RETYPE busy: pa=%#llx cause=%#llx\n"),
-							a0, ret.val);
+					printk_deferred(PTMON_RETYPE_BUSY_FMT, a0, ret.val,
+							ptmon_retype_name(a1),
+							ptmon_retype_level(a1, a2));
 			}
 
 			if (unlikely(ret.rc == -EFAULT) && ptmon_crash_rec &&
