@@ -404,7 +404,7 @@ int main(int argc, char **argv)
  assert(!completed&&reset_requested&&dev.frames[0].state==AVD_FRAME_SUBMITTED);
  assert(dev.frames[0].deadline==jiffies);
  /* Model an expired queue until the next firmware boot check. */
- assert(q.failed && !dev.queue_lock);
+ assert(q.failed && !dev.queue_lock && reports==1);
  assert(readl(desc+D_STATE)==AVDQ_STATE_COMPLETE);
  unsigned int pending_resets=reset_requested;
  dev.frames[1].tag=0x11;dev.frames[1].state=AVD_FRAME_SUBMITTED;
@@ -425,7 +425,7 @@ int main(int argc, char **argv)
   messages[1]=AVDQ_NOTIFY|0x11;msg_count=2;msg_read=0;
   assert(avd_qfw_irq(&dev)==IRQ_HANDLED);
   assert(msg_read==2 && !completed && !dev.queue_lock && q.failed);
-  assert(reset_requested==++pending_resets);
+  assert(reset_requested==++pending_resets && reports==1+kind);
   assert(dev.frames[0].deadline==jiffies && dev.frames[1].deadline==jiffies);
   assert(readl(desc+D_STATE)==AVDQ_STATE_COMPLETE);
   assert(readl(desc+64+D_STATE)==AVDQ_STATE_COMPLETE);
@@ -440,7 +440,7 @@ int main(int argc, char **argv)
  writel(0,desc+D_STATUS);
  writel(2,desc+64+D_STATE);writel(0x11,desc+64+D_CTAG);
  messages[1]=0x54530011;msg_count=2;msg_read=0;
- avd_qfw_irq(&dev);assert(completed==2&&msg_read==2);
+ avd_qfw_irq(&dev);assert(completed==2&&msg_read==2 && reports==2);
  dev.frames[0].state=AVD_FRAME_SUBMITTED;dev.frames[0].tag=0x20;
  writel(2,desc+D_STATE);messages[0]=0x54530010;msg_count=1;msg_read=0;
  avd_qfw_irq(&dev);assert(completed==2&&dev.frames[0].state==AVD_FRAME_SUBMITTED);
@@ -1099,7 +1099,12 @@ def main():
     inst = inst.replace('u32 offsets[4])\n{', 'u32 offsets[4])\n{\n assert(addr);')
     inst = inst.replace('push(ctx, (addr + offsets[i]) >> 7);', '{ record_dma(ctx,addr+offsets[i],7,1); push(ctx, (addr + offsets[i]) >> 7); }')
     helpers = re.sub(r'^#include.*\n', '', (ROOT / 'avd-h264-params.h').read_text(), flags=re.M)
-    code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config +
+    report_check = r'''
+#undef dev_err_ratelimited
+static unsigned int reports;
+#define dev_err_ratelimited(d,fmt,...) do { (void)(d); if(!strcmp((fmt),"queue: fatal completion, reset requested\n")) { assert(reset_requested && !avd->queue_lock); reports++; } } while (0)
+'''
+    code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config + report_check +
                     function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit') +
                     function(qfw, 'avd_qfw_fail_all') + function(qfw, 'avd_qfw_irq') + MAIN)
     exe = out / 'program-test'
