@@ -32,6 +32,7 @@ struct cd321x_test_ctrl {
 	unsigned int failing_event_reads;
 	unsigned int failing_clear_writes;
 	unsigned int failing_mask_reads;
+	unsigned int failing_state_reads;
 	unsigned int failing_status_reads;
 	unsigned int failing_identity_reads;
 	u32 status;
@@ -99,6 +100,10 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 		memcpy(val, ctrl->cmd1, min(val_size, sizeof(ctrl->cmd1)));
 		break;
 	case TEST_REG_SYSTEM_POWER_STATE:
+		if (ctrl->failing_state_reads) {
+			ctrl->failing_state_reads--;
+			return -ETIMEDOUT;
+		}
 		memcpy(val, &ctrl->power_state, 1);
 		break;
 	case TEST_REG_INT_MASK1:
@@ -559,6 +564,41 @@ static void cd321x_resume_mask_read_error_recovers_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ctrl.int_mask, expected);
 }
 
+/* A failed S0 read needs setup even when the interrupt mask survived. */
+static void cd321x_resume_s0_read_error_recovers_test(struct kunit *test)
+{
+	static const struct property_entry props[] = {
+		PROPERTY_ENTRY_BOOL("apple,sleep-ssps"),
+		{}
+	};
+	struct cd321x_test *t = cd321x_test_port(test);
+	struct tps6598x *tps = &t->cd.tps;
+	int ret;
+
+	ret = device_create_managed_software_node(tps->dev, props, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(tps->dev), 0);
+
+	/* Send S3 on the test bus without changing the system suspend state. */
+	scoped_guard(mutex, &tps->lock)
+		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_TRUE(test, t->cd.ssps_s3_sent);
+	KUNIT_ASSERT_EQ(test, t->ctrl.power_state, (u8)TPS_SYSTEM_POWER_STATE_S3);
+	KUNIT_ASSERT_EQ(test, t->ctrl.int_mask, tps->data->irq_mask1);
+	t->ctrl.failing_state_reads = 1;
+	tipd_complete(tps->dev);
+	cd321x_test_recover(test, t);
+
+	/* Check the effect after the worker, which can run before complete returns. */
+	scoped_guard(mutex, &tps->lock) {
+		KUNIT_EXPECT_EQ(test, t->ctrl.failing_state_reads, 0U);
+		KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)TPS_SYSTEM_POWER_STATE_S0);
+		KUNIT_EXPECT_EQ(test, t->ctrl.int_mask, tps->data->irq_mask1);
+		KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	}
+}
+
 /* A polled controller whose plug event never reached the driver */
 static void cd321x_poll_finds_lost_plug_test(struct kunit *test)
 {
@@ -839,6 +879,7 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_resume_acknowledges_events_test),
 	KUNIT_CASE(cd321x_resume_restores_wiped_int_mask_test),
 	KUNIT_CASE(cd321x_resume_mask_read_error_recovers_test),
+	KUNIT_CASE(cd321x_resume_s0_read_error_recovers_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_plug_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_unplug_test),
 	KUNIT_CASE(cd321x_poll_same_plug_test),
