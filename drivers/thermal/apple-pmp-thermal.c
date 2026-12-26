@@ -59,6 +59,7 @@ struct apple_pmp_cluster {
 
 static struct {
 	const struct apple_pmp_sensor_data *sensors;
+	bool reject_nonpositive_hotspot;
 	struct thermal_zone_device *zone;
 	struct apple_pmp_cluster clusters[2];
 	struct mutex lock; /* Serializes sensor reads, mode changes and guard updates. */
@@ -396,6 +397,18 @@ static int apple_pmp_sample_all(struct apple_pmp_snapshot *snapshot,
 		found = true;
 	}
 	snapshot->finished_ns = ktime_get_ns();
+	/*
+	 * On J715 a successful scan can transiently report a zero hotspot.
+	 * Never cache this as a cool observation or extend it across a later
+	 * power-gated interval. Check the aggregate so a valid hot channel
+	 * still reaches critical confirmation. Leave genuine errors intact.
+	 */
+	if (pmp_thermal.reject_nonpositive_hotspot && found && !first_error &&
+	    *value <= 0) {
+		pr_warn_once("apple-pmp-thermal: J715 nonpositive hotspot (%ld mC), retrying\n",
+			     *value);
+		return -EAGAIN;
+	}
 	return first_error ?: (found ? 0 : -ENODATA);
 }
 
@@ -1252,6 +1265,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	if (!of_device_is_compatible(sensors->dev->of_node, "apple,t8132-pmp-v2"))
 		return -ENODEV;
 	pmp_thermal.sensors = sensors;
+	pmp_thermal.reject_nonpositive_hotspot = of_machine_is_compatible("apple,j715");
 	pmp_thermal.gpu_published = false;
 	pmp_thermal.sleep_paused_ns = 0;
 	pmp_thermal.cached_error = -EAGAIN;
