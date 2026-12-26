@@ -2614,6 +2614,25 @@ static int bcm4377_hci_post_init(struct hci_dev *hdev)
 	return 0;
 }
 
+/* Private diagnostic. One module-wide total across controllers and peers. */
+static atomic64_t bcm4377_acl_enqueued = ATOMIC64_INIT(0);
+
+static ssize_t acl_enqueued_show(struct device_driver *driver, char *buf)
+{
+	return sysfs_emit(buf, "%llu\n",
+			  (unsigned long long)atomic64_read(&bcm4377_acl_enqueued));
+}
+
+/* Even aggregate timing reveals activity. Keep the raw counter owner-only. */
+static struct driver_attribute driver_attr_acl_enqueued =
+	__ATTR_RO_MODE(acl_enqueued, 0400);
+
+static struct attribute *bcm4377_stats_attrs[] = {
+	&driver_attr_acl_enqueued.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(bcm4377_stats);
+
 static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
@@ -2645,6 +2664,9 @@ static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 		hdev->stat.err_tx++;
 		return ret;
 	}
+
+	if (ring == &bcm4377->acl_h2d_ring)
+		atomic64_inc(&bcm4377_acl_enqueued);
 
 	hdev->stat.byte_tx += skb->len;
 	kfree_skb(skb);
@@ -4578,6 +4600,7 @@ static struct pci_driver bcm4377_pci_driver = {
 	.id_table = bcm4377_devid_table,
 	.probe = bcm4377_probe,
 	.err_handler = &bcm4377_err_handler,
+	.groups = bcm4377_stats_groups,
 	.driver.pm = &bcm4377_ops,
 };
 
