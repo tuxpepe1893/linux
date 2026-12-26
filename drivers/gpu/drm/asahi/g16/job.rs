@@ -541,7 +541,15 @@ impl Job {
             for engine in 0..2 {
                 if let Some(seq) = wait.last_ordinal[engine] {
                     wait.queue.cancelled_through(engine, seq)?;
-                    if wait.queue.published[engine].load(Ordering::Acquire) < seq {
+                    // Match Order::ready for a render named by a firmware wait.
+                    let progress = if order.engine == super::command::COMPUTE
+                        && engine == super::command::RENDER
+                    {
+                        &wait.queue.completed[engine]
+                    } else {
+                        &wait.queue.published[engine]
+                    };
+                    if progress.load(Ordering::Acquire) < seq {
                         return Err(EAGAIN);
                     }
                 }
