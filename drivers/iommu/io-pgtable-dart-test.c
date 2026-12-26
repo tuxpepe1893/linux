@@ -906,6 +906,7 @@ struct dart_test_gl2_mock {
 	bool inject_clear_eagain_once;
 	bool inject_untype_ebusy_once;
 	u32 max_clear_chunk;
+	bool refill_quarantine_once;
 	u32 quarantine_cap;
 	u32 quarantine_used;
 	u32 last_tlb_flush_seen;
@@ -1041,7 +1042,9 @@ static int dart_test_mock_write_range(phys_addr_t table_pa, u32 start_idx,
 
 		if (t->tlb_other != m->last_tlb_flush_seen) {
 			m->last_tlb_flush_seen = t->tlb_other;
-			m->quarantine_used = 0;
+			m->quarantine_used = m->refill_quarantine_once ?
+					     m->quarantine_cap : 0;
+			m->refill_quarantine_once = false;
 		}
 		if (m->quarantine_used + count > m->quarantine_cap)
 			return -EAGAIN;
@@ -1314,6 +1317,34 @@ static void dart_test_gl2_dma_mediated_lifecycle(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 1024 * SZ_16K), 0ULL);
 		KUNIT_EXPECT_EQ(test,
 				ops->iova_to_phys(ops, (1024 + 239) * SZ_16K),
+				0ULL);
+
+		/*
+		 * Fill a 64-page batch, then model a refill after the
+		 * first flush.  The final page needs a second flush without
+		 * advancing the leaf index or returning short to the caller.
+		 */
+		mapped = 0;
+		KUNIT_ASSERT_EQ(test,
+				ops->map_pages(ops, 1024 * SZ_16K, 0x80000000,
+					       SZ_16K, 65,
+					       IOMMU_READ | IOMMU_WRITE,
+					       GFP_KERNEL, &mapped),
+				0);
+		KUNIT_ASSERT_EQ(test, mapped, (size_t)(65 * SZ_16K));
+		tlb0 = t->tlb_other;
+		mock.last_tlb_flush_seen = tlb0;
+		mock.quarantine_used = 0;
+		mock.refill_quarantine_once = true;
+		KUNIT_EXPECT_EQ(test,
+				ops->unmap_pages(ops, 1024 * SZ_16K, SZ_16K,
+						 65, NULL),
+				(size_t)(65 * SZ_16K));
+		KUNIT_EXPECT_FALSE(test, mock.refill_quarantine_once);
+		KUNIT_EXPECT_EQ(test, t->tlb_other - tlb0, 2U);
+		KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 1024 * SZ_16K), 0ULL);
+		KUNIT_EXPECT_EQ(test,
+				ops->iova_to_phys(ops, (1024 + 64) * SZ_16K),
 				0ULL);
 		mock.quarantine_cap = 0;
 		mock.quarantine_used = 0;
