@@ -5359,6 +5359,293 @@ static void apple_dart_test_gl2_retire_callers(struct kunit *test)
 }
 #endif
 
+#if defined(CONFIG_ARM64_16K_PAGES) && !defined(CONFIG_ARM64_APPLE_GL2_PTMON) && \
+	defined(CONFIG_IOMMU_IO_PGTABLE_DART_KUNIT_TEST) && !defined(CONFIG_IOMMU_DEBUG_PAGEALLOC)
+/*
+ * Private virt guest only. Three 16K tables, one 16K data page and all
+ * registers are KUnit allocations. Use real DART2 map, unmap, PM and TLB
+ * command code. Emulate just a single SID 0 leaf with one drain dependency.
+ */
+struct apple_dart_wake {
+	struct apple_dart_test_retire stop;
+	struct apple_dart dart;
+	struct apple_gl2_dma_ops ops;
+	struct io_pgtable_ops *pt;
+	u64 *table[3];
+	unsigned int allocated;
+	unsigned int freed;
+	unsigned int clears;
+	unsigned int wakes;
+	unsigned int completions;
+	bool enabled;
+	bool tracking;
+	bool held;
+	bool unexpected;
+};
+
+/* The GL2 ops have no instance cookie. Only this isolated guest registers them. */
+static struct apple_dart_wake *apple_dart_wake_mock;
+
+static void *apple_dart_wake_alloc(void *cookie, size_t size, gfp_t gfp)
+{
+	struct apple_dart_wake *w = cookie;
+
+	if (size != SZ_16K || w->allocated >= ARRAY_SIZE(w->table)) {
+		w->unexpected = true;
+		return NULL;
+	}
+	return w->table[w->allocated++];
+}
+
+static void apple_dart_wake_free(void *cookie, void *pages, size_t size)
+{
+	struct apple_dart_wake *w = cookie;
+
+	/* KUnit owns the buffers. Confirm that the backend released each once. */
+	if (size != SZ_16K || w->freed >= w->allocated ||
+	    pages != w->table[w->allocated - w->freed - 1])
+		w->unexpected = true;
+	else
+		w->freed++;
+}
+
+/* Never translate a callback-supplied address into a pointer. */
+static int apple_dart_wake_install(phys_addr_t pa, u32 index, u64 old, u64 new,
+				   u32 level, bool mmio, u64 *actual)
+{
+	struct apple_dart_wake *w = apple_dart_wake_mock;
+	u64 *entry;
+
+	if (!w || index || mmio || old || !level || level >= ARRAY_SIZE(w->table) ||
+	    pa != virt_to_phys(w->table[level - 1]) ||
+	    new != ((virt_to_phys(w->table[level]) >> 4) | BIT_ULL(0)))
+		return -EINVAL;
+	entry = w->table[level - 1];
+	if (actual)
+		*actual = READ_ONCE(*entry);
+	if (READ_ONCE(*entry))
+		return -EINVAL;
+	WRITE_ONCE(*entry, new);
+	return 0;
+}
+
+static int apple_dart_wake_remove(phys_addr_t pa, u32 index, u64 value,
+				  u32 level, bool mmio)
+{
+	struct apple_dart_wake *w = apple_dart_wake_mock;
+
+	if (!w || index || value || mmio || !level || level >= ARRAY_SIZE(w->table) ||
+	    pa != virt_to_phys(w->table[level - 1]))
+		return -EINVAL;
+	WRITE_ONCE(w->table[level - 1][0], 0);
+	return 0;
+}
+
+static int apple_dart_wake_leaf(phys_addr_t pa, u32 index, u32 count, u64 pte,
+				u64 step, bool clear, bool mmio, u64 *fail)
+{
+	struct apple_dart_wake *w = apple_dart_wake_mock;
+	u64 *table;
+	u32 i;
+
+	if (!w || pa != virt_to_phys(w->table[2]) || mmio || !count ||
+	    index >= SZ_16K / sizeof(u64) || count > SZ_16K / sizeof(u64) - index)
+		return -EINVAL;
+	table = w->table[2];
+	if (!clear) {
+		if (index || count != 1 || !pte || step != SZ_16K || READ_ONCE(*table))
+			return -EINVAL;
+		WRITE_ONCE(*table, pte);
+		return 0;
+	}
+	/* Whole-table teardown after the measured unmap is outside the sample. */
+	if (w->tracking) {
+		if (index || count != 1 || pte || step || !(READ_ONCE(*table) & 1))
+			return -EINVAL;
+		w->clears++;
+		w->held = true;
+	}
+	for (i = 0; i < count; i++)
+		WRITE_ONCE(table[index + i], 0);
+	return 0;
+}
+
+static int apple_dart_wake_resume(struct device *dev)
+{
+	struct apple_dart_wake *w = dev_get_drvdata(dev);
+
+	if (!w || w != apple_dart_wake_mock || w->dart.dev != dev)
+		return -EINVAL;
+	if (!w->tracking || !w->held || w->clears != 1 ||
+	    atomic_read(&dev->power.usage_count) != 1)
+		w->unexpected = true;
+	w->wakes++;
+	WRITE_ONCE(w->dart.gl2_translation_off, false);
+	return 0;
+}
+
+static const struct dev_pm_ops apple_dart_wake_pm = {
+	.runtime_resume = apple_dart_wake_resume,
+};
+
+static int apple_dart_wake_command(void __iomem *addr, u32 value)
+{
+	struct apple_dart_wake *w = apple_dart_wake_mock;
+	u32 command = DART_T8110_TLB_CMD_V2 |
+		      FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID);
+
+	/* Only a completed V2 SID 0 invalidate releases this single mock leaf. */
+	if (!w || addr != w->dart.regs + DART_T8110_TLB_CMD || value != command)
+		return -EINVAL;
+	if (!w->tracking || !w->held || w->wakes != 1 || w->completions ||
+	    READ_ONCE(w->table[2][0]) || atomic_read(&w->dart.dev->power.usage_count) != 1) {
+		w->unexpected = true;
+		return -EINVAL;
+	}
+	writel(value, addr);
+	if (readl(addr) != command)
+		return -EIO;
+	w->completions++;
+	w->held = false;
+	return 0;
+}
+
+static void apple_dart_wake_cleanup(void *data)
+{
+	struct apple_dart_wake *w = data;
+
+	w->tracking = false;
+	if (w->enabled)
+		pm_runtime_disable(w->dart.dev);
+	free_io_pgtable_ops(w->pt);
+	apple_gl2_dma_ops_unregister(&w->ops);
+	apple_dart_wake_mock = NULL;
+}
+
+static void apple_dart_test_gl2_wake_completion(struct kunit *test)
+{
+	struct io_pgtable_cfg cfg = {
+		.pgsize_bitmap = SZ_16K,
+		.ias = 42,
+		.oas = 42,
+		.coherent_walk = true,
+		.quirks = IO_PGTABLE_QUIRK_MEDIATED_TABLES,
+		.alloc = apple_dart_wake_alloc,
+		.free = apple_dart_wake_free,
+	};
+	const char *name = "apple-dart-virt-wake";
+	struct apple_dart_domain *dd;
+	struct device_driver *drv;
+	struct apple_dart_wake *w;
+	struct apple_dart *dart;
+	unsigned int i;
+	size_t mapped = 0, removed;
+	phys_addr_t frame;
+	void *data;
+
+	if (!of_machine_is_compatible("linux,dummy-virt") || num_online_cpus() != 1 ||
+	    apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active() ||
+	    apple_gl2_dma_nvmmu_active() || apple_gl2_dma_uat_active())
+		kunit_skip(test, "private single-CPU ARM64 QEMU virt guest only");
+
+	KUNIT_ASSERT_NULL(test, apple_dart_wake_mock);
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	for (i = 0; i < ARRAY_SIZE(w->table); i++) {
+		w->table[i] = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, w->table[i]);
+		KUNIT_ASSERT_TRUE(test, IS_ALIGNED(virt_to_phys(w->table[i]), SZ_16K));
+		KUNIT_ASSERT_TRUE(test, virt_to_phys(w->table[i]) <= DMA_BIT_MASK(42));
+	}
+	data = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	frame = virt_to_phys(data);
+	KUNIT_ASSERT_TRUE(test, frame && IS_ALIGNED(frame, SZ_16K) && frame <= DMA_BIT_MASK(42));
+
+	dart = &w->dart;
+	drv = kunit_driver_create(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	drv->pm = &apple_dart_wake_pm;
+	dart->dev = kunit_device_register_with_driver(test, name, drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	KUNIT_ASSERT_TRUE(test, dart->dev->driver == drv);
+	dev_set_drvdata(dart->dev, w);
+	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_32K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
+	dart->hw = &apple_dart_hw_t8110;
+	dart->version = 0x0202;
+	dart->num_streams = 1;
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dart->dev), 0);
+	dart->gl2_translation_off = true;
+
+	test->priv = &w->stop;
+	kunit_activate_static_stub(test, apple_dart_retire_stuck, apple_dart_test_stuck);
+	w->ops = apple_dart_mock_gl2_ops;
+	w->ops.dart_cmpxchg_entry = apple_dart_wake_install;
+	w->ops.dart_write_entry = apple_dart_wake_remove;
+	w->ops.dart_write_range = apple_dart_wake_leaf;
+	w->ops.dart_write_mmio32 = apple_dart_wake_command;
+	KUNIT_ASSERT_EQ(test, apple_gl2_dma_ops_register(&w->ops, true, false), 0);
+	apple_dart_wake_mock = w;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_wake_cleanup, w), 0);
+
+	/* Prepopulate exactly one leaf. No hardware page walker is attached. */
+	cfg.iommu_dev = dart->dev;
+	w->pt = alloc_io_pgtable_ops(APPLE_DART2, &cfg, w);
+	KUNIT_ASSERT_NOT_NULL(test, w->pt);
+	KUNIT_ASSERT_EQ(test, w->pt->map_pages(w->pt, 0, frame, SZ_16K, 1,
+			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped), 0);
+	KUNIT_ASSERT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_ASSERT_TRUE(test, w->pt->iova_to_phys(w->pt, 0) == frame);
+	KUNIT_ASSERT_EQ(test, w->allocated, 3U);
+
+	dd->pgtbl_ops = w->pt;
+	dd->mask = DMA_BIT_MASK(42);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	dd->domain.pgsize_bitmap = SZ_16K;
+	dd->domain.ops = apple_dart_iommu_ops.default_domain_ops;
+	dd->stream_maps[0].dart = dart;
+	atomic_long_set(&dd->stream_maps[0].sidmap[0], BIT(0));
+	KUNIT_ASSERT_NULL(test, dd->dcp);
+	KUNIT_ASSERT_FALSE(test, dart->v27_provider);
+	KUNIT_ASSERT_NULL(test, dart->m5_sleep_owner);
+	KUNIT_ASSERT_NOT_NULL(test, dd->domain.ops);
+	KUNIT_ASSERT_NOT_NULL(test, dd->domain.ops->unmap_pages);
+	KUNIT_ASSERT_NOT_NULL(test, dd->domain.ops->iotlb_sync);
+	pm_runtime_enable(dart->dev);
+	w->enabled = true;
+	w->tracking = true;
+	removed = iommu_unmap(&dd->domain, 0, SZ_16K);
+	w->tracking = false;
+
+	/* Snapshot before freeing any table. The backend never sees these expectations. */
+	KUNIT_EXPECT_EQ(test, removed, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, w->clears, 1U);
+	KUNIT_EXPECT_TRUE(test, w->pt->iova_to_phys(w->pt, 0) == 0);
+	KUNIT_EXPECT_EQ(test, w->stop.calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dd->retire_failed);
+	KUNIT_EXPECT_EQ(test, dart->display_writers, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, w->wakes, 1U);
+	KUNIT_EXPECT_EQ(test, w->completions, 1U);
+	KUNIT_EXPECT_EQ(test, dart->tlb_commands, 1UL);
+	KUNIT_EXPECT_FALSE(test, dart->gl2_tlbi_pending);
+	KUNIT_EXPECT_FALSE(test, w->held);
+
+	kunit_release_action(test, apple_dart_wake_cleanup, w);
+	KUNIT_EXPECT_EQ(test, w->freed, 3U);
+	KUNIT_EXPECT_FALSE(test, w->unexpected);
+	KUNIT_EXPECT_NULL(test, apple_dart_wake_mock);
+	KUNIT_EXPECT_FALSE(test, apple_gl2_dma_dart_active());
+}
+#endif
+
 static void apple_dart_test_gl2_dma_mediation(struct kunit *test)
 {
 	struct apple_dart_gl2_mock mock = { .blocked_pa = 0x100080000ULL };
@@ -6491,6 +6778,10 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_gl2_release_shared_sid),
 #ifdef APPLE_DART_KUNIT_VIRT_CALLERS
 	KUNIT_CASE(apple_dart_test_gl2_retire_callers),
+#endif
+#if defined(CONFIG_ARM64_16K_PAGES) && !defined(CONFIG_ARM64_APPLE_GL2_PTMON) && \
+	defined(CONFIG_IOMMU_IO_PGTABLE_DART_KUNIT_TEST) && !defined(CONFIG_IOMMU_DEBUG_PAGEALLOC)
+	KUNIT_CASE(apple_dart_test_gl2_wake_completion),
 #endif
 #endif
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_range),
