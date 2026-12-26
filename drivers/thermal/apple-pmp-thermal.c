@@ -405,8 +405,17 @@ static int apple_pmp_sample_all(struct apple_pmp_snapshot *snapshot,
 	 */
 	if (pmp_thermal.reject_nonpositive_hotspot && found && !first_error &&
 	    *value <= 0) {
-		pr_warn_once("apple-pmp-thermal: J715 nonpositive hotspot (%ld mC), retrying\n",
-			     *value);
+		unsigned int valid_mask = 0, zero_mask = 0;
+
+		for (i = 0; i < PMP_TEMP_CHANNELS; i++) {
+			if (snapshot->errors[i])
+				continue;
+			valid_mask |= BIT(i);
+			if (!snapshot->values[i])
+				zero_mask |= BIT(i);
+		}
+		pr_warn_once("apple-pmp-thermal: J715 nonpositive hotspot (%ld mC), valid=%#x zero=%#x, retrying\n",
+			     *value, valid_mask, zero_mask);
 		return -EAGAIN;
 	}
 	return first_error ?: (found ? 0 : -ENODATA);
