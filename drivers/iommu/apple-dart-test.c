@@ -4308,12 +4308,17 @@ static void apple_dart_test_display_scanout(struct kunit *test)
 		const char *path;
 		bool probe;
 		bool available;
+		bool t8132_only;
 	} darts[] = {
-		{ "/kunit-dart-scanout/disp-iommu", true, true },
-		{ "/kunit-dart-scanout/ext-disp-iommu", true, true },
-		{ "/kunit-dart-scanout/held-disp-iommu", true, false },
-		{ "/kunit-dart-scanout/fw-iommu", false, false },
-		{ "/kunit-dart-scanout/storage-iommu", false, false },
+		{ "/kunit-dart-scanout/disp-iommu", true, true, false },
+		{ "/kunit-dart-scanout/ext-disp-iommu", true, true, false },
+		{ "/kunit-dart-scanout/held-disp-iommu", true, false, false },
+		{ "/kunit-dart-scanout/fw-iommu", false, false, false },
+		{ "/kunit-dart-scanout/storage-iommu", false, false, false },
+		{ "/kunit-dart-scanout/t8132-disp-iommu", false, false, true },
+		{ "/kunit-dart-scanout/t8132-ext-iommu", false, false, true },
+		{ "/kunit-dart-scanout/t8132-fw-iommu", false, false, false },
+		{ "/kunit-dart-scanout/t8132-off-iommu", false, false, false },
 	};
 
 	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_dart_scanout_test), 0);
@@ -4321,8 +4326,12 @@ static void apple_dart_test_display_scanout(struct kunit *test)
 		struct device_node *np __free(device_node) = of_find_node_by_path(darts[i].path);
 
 		KUNIT_ASSERT_NOT_NULL_MSG(test, np, "%s", darts[i].path);
-		KUNIT_EXPECT_EQ_MSG(test, apple_dart_display_scanout(np, false), darts[i].probe,
-				    "%s", darts[i].path);
+		KUNIT_EXPECT_EQ_MSG(test, apple_dart_probe_scanout(np, true, false),
+				    darts[i].probe, "%s", darts[i].path);
+		KUNIT_EXPECT_EQ_MSG(test, apple_dart_probe_scanout(np, true, true),
+				    darts[i].probe || darts[i].t8132_only, "%s", darts[i].path);
+		KUNIT_EXPECT_FALSE_MSG(test, apple_dart_probe_scanout(np, false, true),
+				       "%s", darts[i].path);
 		KUNIT_EXPECT_EQ_MSG(test, apple_dart_display_scanout(np, true),
 				    darts[i].available, "%s", darts[i].path);
 	}

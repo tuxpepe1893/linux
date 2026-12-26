@@ -513,7 +513,7 @@ struct apple_dart {
 	bool pmp_wake_gated;
 	/* TLB commands written, counted under the lock: see apple_dart_t8110_tlb_wait(). */
 	unsigned long tlb_commands;
-	/* A locked DART a display subsystem scans out through: apple_dart_display_scanout(). */
+	/* A locked DART a display subsystem scans out through: apple_dart_probe_scanout(). */
 	bool display_scanout;
 	/*
 	 * System sleep or a failed restore left the ISP host streams' registers
@@ -8090,6 +8090,30 @@ static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
 }
 
 /*
+ * T8132 uses its own master compatible. Before platform population,
+ * gate_t8132_v27_display_iommus() lists the admitted scanout DARTs on
+ * that master. The firmware DARTs belong to the DCP nodes themselves.
+ * Only change eligibility for the bounded range invalidate wait at probe.
+ * Keep the hibernation reimport decision and borrowed tables unchanged.
+ */
+static bool apple_dart_probe_scanout(struct device_node *np, bool locked, bool t8132_v27)
+{
+	if (!locked)
+		return false;
+
+	if (t8132_v27) {
+		for_each_compatible_node_scoped(display, NULL, "apple,t8132-display-subsystem") {
+			if (of_device_is_available(display) &&
+			    apple_dart_np_is_iommu_of(display, np))
+				return true;
+		}
+	}
+
+	/* A staged display gate may still hold the generic master disabled. */
+	return apple_dart_display_scanout(np, false);
+}
+
+/*
  * A display processor (a node named dcp, internal or external, whatever its
  * compatible), one of its children such as PIODMA, or the display subsystem.
  */
@@ -9160,11 +9184,8 @@ params_done:
 				    &dart->sleep_restore_late);
 	/* Reserved table-page lifetime requires the matched three-level loader. */
 	dart->fw_handoff = apple_dart_fw_handoff_enabled(dart);
-	/*
-	 * Only a locked DART takes the range invalidates apple_dart_t8110_tlb_wait()
-	 * waits out. The display subsystem may still be held back as disabled here.
-	 */
-	dart->display_scanout = dart->locked && apple_dart_display_scanout(dev->of_node, false);
+	dart->display_scanout = apple_dart_probe_scanout(dev->of_node, dart->locked,
+							 t8132_dcp || t8132_dcpext);
 	/* Locked DART TCR_4LEVEL bits are immutable after boot; cache them while powered. */
 	if (dart->locked && !dart->cold_gen3 && dart->hw->tcr_4level) {
 		unsigned int sid;
