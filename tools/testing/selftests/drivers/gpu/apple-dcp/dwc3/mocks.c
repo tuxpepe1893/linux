@@ -292,6 +292,14 @@ static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy 
 {
 	(void)p;
 }
+
+/* The optional T8132 sequence cannot apply to the older PHYs here. */
+static int atcphy_t8132_tunnel_before_release(struct apple_atcphy *p)
+{
+	assert(p->hw->gen != ATCPHY_GENERATION_T8132);
+	return 0;
+}
+
 /* Model the USB2 power-on boundary's running state. */
 static unsigned int usb2_starts;
 static void atcphy_usb2_power_on(struct apple_atcphy *p)

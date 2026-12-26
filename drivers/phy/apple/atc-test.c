@@ -2535,6 +2535,9 @@ struct atcphy_test_usb3_tunnel {
 	unsigned int usb4;
 	unsigned int dummy;
 	bool dummy_locked;
+	unsigned int checks;
+	bool fail_park;
+	struct phy *cio;
 };
 
 static int atcphy_test_tunnel_usb4(struct apple_atcphy *atcphy)
@@ -2802,7 +2805,191 @@ static void atcphy_test_t8132_tunnel_while_parked(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
 }
 
+/* All registers here are guest memory. The real default stays off. */
+static bool atcphy_test_early_opt_in(struct apple_atcphy *atcphy)
+{
+	lockdep_assert_held(&atcphy->lock);
+	return true;
+}
+
+static struct apple_atcphy *atcphy_test_early_setup(struct kunit *test)
+{
+	struct atcphy_test_usb3_tunnel *calls;
+	struct apple_atcphy *atcphy;
+	struct phy *cio;
+	void *ph, *usb;
+
+	atcphy = atcphy_test_alloc_t8132_cio(test, &cio);
+	calls = test->priv;
+	calls->cio = cio;
+	ph = kunit_kzalloc(test, PIPEHANDLER_T8132_USB2_CONFIG + 4, GFP_KERNEL);
+	usb = kunit_kzalloc(test, USB2PHY_MISCTUNE + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ph);
+	KUNIT_ASSERT_NOT_NULL(test, usb);
+	atcphy->regs.pipehandler = (__force void __iomem *)ph;
+	atcphy->regs.usb2phy = (__force void __iomem *)usb;
+	writel(USB2PHY_SIG_HOST_T8132, atcphy->regs.usb2phy + USB2PHY_SIG);
+	writel(PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN,
+	       atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN);
+	writel(0x22, atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL);
+	writel(0x16, atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE_VALUES);
+	writel(BIT(7), atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE);
+	KUNIT_ASSERT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), 0);
+	return atcphy;
+}
+
+static void atcphy_test_t8132_early_boot(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_early_setup(test);
+	struct atcphy_test_usb3_tunnel *calls = test->priv;
+	void __iomem *ph = atcphy->regs.pipehandler;
+
+	kunit_activate_static_stub(test, atcphy_early_tunnel_enabled, atcphy_test_early_opt_in);
+	KUNIT_ASSERT_EQ(test, atcphy_dwc3_reset_deassert(&atcphy->rcdev, 0), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->dwc3_running);
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_AON_GEN), PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_MUX_CTRL), 0x11U);
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_OVERRIDE_VALUES), 0x16U);
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_OVERRIDE), BIT(7));
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_LOCK_REQ), 0U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_usb3_route(atcphy, true), 0);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 0U);
+}
+
+static void atcphy_test_t8132_early_disconnected(struct kunit *test)
+{
+	struct apple_atcphy *p = atcphy_test_early_setup(test);
+	struct atcphy_test_usb3_tunnel *calls = test->priv;
+
+	kunit_activate_static_stub(test, atcphy_early_tunnel_enabled, atcphy_test_early_opt_in);
+	KUNIT_ASSERT_EQ(test, atcphy_dwc3_reset_deassert(&p->rcdev, 0), 0);
+	KUNIT_ASSERT_FALSE(test, p->host_active);
+	KUNIT_ASSERT_TRUE(test, p->dwc3_running);
+	KUNIT_ASSERT_EQ(test, p->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+
+	/* The router is leaving before the new controller has selected its role. */
+	KUNIT_ASSERT_EQ(test, apple_atcphy_cio_usb3_tunnel(calls->cio, false), 0);
+	KUNIT_EXPECT_EQ(test, p->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, calls->dummy, 1U);
+	KUNIT_EXPECT_TRUE(test, calls->dummy_locked);
+	KUNIT_ASSERT_EQ(test, apple_atcphy_cio_usb3_tunnel(calls->cio, false), 0);
+	KUNIT_EXPECT_EQ(test, calls->dummy, 1U);
+	KUNIT_ASSERT_EQ(test, apple_atcphy_cio_usb3_tunnel(calls->cio, true), 0);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 0U);
+	KUNIT_EXPECT_EQ(test, p->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	p->host_active = true;
+	scoped_guard(mutex, &p->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_usb3_route(p, true), 0);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 1U);
+}
+
+static void atcphy_test_t8132_early_guards(struct kunit *test)
+{
+	struct apple_atcphy *p = atcphy_test_early_setup(test);
+	void __iomem *ph = p->regs.pipehandler;
+	/* Every positive fixture condition is inverted in turn and restored. */
+	bool *flags[] = {
+		&p->cio_usb3_tunnel, &p->t8132_ss, &p->t8132_common_owned, &p->cio_tunables,
+		&p->fixed_usb2, &p->fixed_ss, &p->usb2_device, &p->host_active, &p->dwc3_running,
+		&p->mode_dirty, &p->pipe_pending, &p->pipe_dirty, &p->t8132_failed,
+		&p->t8132_suspended, &p->cio_sleep.prepared, &p->pd_was_off,
+		&p->usb_off_pending, &p->sleep_dead,
+	};
+	struct {
+		void __iomem *reg;
+		u32 value;
+	} gates[] = {
+		{ p->regs.usb2phy + USB2PHY_SIG, 0 },
+		{ ph + PIPEHANDLER_AON_GEN, 0 },
+		{ ph + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N },
+		{ ph + PIPEHANDLER_LOCK_REQ, PIPEHANDLER_LOCK_EN },
+		{ ph + PIPEHANDLER_LOCK_ACK, PIPEHANDLER_LOCK_EN },
+		{ ph + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID },
+		{ ph + PIPEHANDLER_MUX_CTRL, 0x08 },
+	};
+	int i;
+
+	guard(mutex)(&p->lock);
+	KUNIT_ASSERT_EQ(test, atcphy_t8132_tunnel_before_release(p), 0);
+	KUNIT_ASSERT_EQ(test, p->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	kunit_activate_static_stub(test, atcphy_early_tunnel_enabled, atcphy_test_early_opt_in);
+	for (i = 0; i < ARRAY_SIZE(flags); i++) {
+		*flags[i] = !*flags[i];
+		KUNIT_ASSERT_EQ(test, atcphy_t8132_tunnel_before_release(p), 0);
+		*flags[i] = !*flags[i];
+		KUNIT_ASSERT_EQ_MSG(test, readl(ph + PIPEHANDLER_MUX_CTRL), 0x22U, "flag %d", i);
+	}
+	for (i = 0; i < ARRAY_SIZE(gates); i++) {
+		u32 before = readl(gates[i].reg);
+
+		writel(gates[i].value, gates[i].reg);
+		KUNIT_ASSERT_EQ(test, atcphy_t8132_tunnel_before_release(p), 0);
+		KUNIT_EXPECT_EQ_MSG(test, readl(gates[i].reg), gates[i].value, "gate %d", i);
+		writel(before, gates[i].reg);
+		KUNIT_ASSERT_EQ(test, readl(ph + PIPEHANDLER_MUX_CTRL), 0x22U);
+	}
+	p->typec_mode = APPLE_ATCPHY_MODE_TBT;
+	KUNIT_EXPECT_EQ(test, atcphy_t8132_tunnel_before_release(p), 0);
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_MUX_CTRL), 0x22U);
+	p->mode = APPLE_ATCPHY_MODE_TBT;
+	KUNIT_ASSERT_EQ(test, atcphy_t8132_tunnel_before_release(p), 0);
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_MUX_CTRL), 0x11U);
+}
+
+static bool atcphy_test_early_fail_route(struct apple_atcphy *p, u32 data, u32 clk)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct atcphy_test_usb3_tunnel *calls = test->priv;
+	void __iomem *ph = p->regs.pipehandler;
+
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_AON_GEN),
+			PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+	KUNIT_EXPECT_FALSE(test, p->dwc3_running);
+	calls->checks++;
+	if (calls->checks == 2) {
+		KUNIT_EXPECT_EQ(test, data, PIPEHANDLER_MUX_CTRL_DATA_USB4);
+		KUNIT_EXPECT_EQ(test, clk, PIPEHANDLER_MUX_CTRL_CLK_USB4);
+		KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_MUX_CTRL), 0x11U);
+		return false;
+	}
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_MUX_CTRL), 0x22U);
+	return calls->checks == 1 || !calls->fail_park;
+}
+
+static void atcphy_test_t8132_early_rollback(struct kunit *test)
+{
+	struct apple_atcphy *p = atcphy_test_early_setup(test);
+	struct atcphy_test_usb3_tunnel *calls = test->priv;
+	void __iomem *ph = p->regs.pipehandler;
+
+	kunit_activate_static_stub(test, atcphy_early_tunnel_enabled, atcphy_test_early_opt_in);
+	kunit_activate_static_stub(test, atcphy_t8132_mux_matches, atcphy_test_early_fail_route);
+	scoped_guard(mutex, &p->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_t8132_tunnel_before_release(p), 0);
+	KUNIT_ASSERT_EQ(test, calls->checks, 3U);
+	KUNIT_EXPECT_EQ(test, p->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_OVERRIDE), BIT(7));
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_OVERRIDE_VALUES), 0x16U);
+	calls->checks = 0;
+	calls->fail_park = true;
+	KUNIT_EXPECT_EQ(test, atcphy_dwc3_reset_deassert(&p->rcdev, 0), -EIO);
+	KUNIT_EXPECT_TRUE(test, p->early_tunnel_park_failed);
+	KUNIT_EXPECT_TRUE(test, p->t8132_failed);
+	KUNIT_EXPECT_TRUE(test, p->mode_dirty);
+	KUNIT_EXPECT_EQ(test, atcphy_dwc3_reset_deassert(&p->rcdev, 0), -EIO);
+	KUNIT_EXPECT_EQ(test, calls->checks, 3U);
+	KUNIT_EXPECT_FALSE(test, p->dwc3_running);
+	KUNIT_EXPECT_EQ(test, readl(ph + PIPEHANDLER_AON_GEN),
+			PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+}
+
 static struct kunit_case atcphy_t8132_usb3_tunnel_test_cases[] = {
+	KUNIT_CASE(atcphy_test_t8132_early_boot),
+	KUNIT_CASE(atcphy_test_t8132_early_disconnected),
+	KUNIT_CASE(atcphy_test_t8132_early_guards),
+	KUNIT_CASE(atcphy_test_t8132_early_rollback),
 	KUNIT_CASE(atcphy_test_t8132_tunnel_while_parked),
 	KUNIT_CASE(atcphy_test_t8132_pipe_state_for),
 	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_handles),

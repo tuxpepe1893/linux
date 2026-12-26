@@ -214,6 +214,10 @@ static int atcphy_configure_pipehandler_usb3_host_t8152(struct apple_atcphy *a) 
 static void atcphy_usb2_power_on(struct apple_atcphy *a) {
     (void)a; assert(!"USB2-only power restore reached");
 }
+/* This model uses the default, disabled ordering experiment. */
+static int atcphy_t8132_tunnel_before_release(struct apple_atcphy *a) {
+    (void)a; return 0;
+}
 /* The lanes and the PIPE come up before the controller leaves reset. */
 static void atcphy_fixed_ss_start(struct apple_atcphy *a) {
     assert(a->fixed_ss);

@@ -870,6 +870,8 @@ struct atcphy_cio_sleep {
  * @tunables.usb2phy_reg_dflt: Defaults for the secondary eUSB2 register bank
  * @hw: SoC-specific PHY description
  * @ss_tunables: The complete SuperSpeed tunable set was supplied
+ * @cio_usb3_tunnel: The router announced USB3 on this T8132 link
+ * @early_tunnel_park_failed: Keep reset asserted after an unconfirmed early PIPE park
  * @dp_tunables: T8140 has its complete DP bundle, or T8122 its common calibration
  * @aux_power_requested: AUX power-up began and needs matching shutdown
  * @mode_dirty: Mode transition needs cleanup before it can be retried
@@ -1037,6 +1039,8 @@ struct apple_atcphy {
 	 * apple_atcphy_cio_usb3_tunnel(). Only meaningful in CIO; cleared when the PHY leaves it.
 	 */
 	bool cio_usb3_tunnel;
+	/* Refuse further starts after an unconfirmed experimental switch and park. */
+	bool early_tunnel_park_failed;
 	struct {
 		void __iomem *regs;
 		struct resource *resource;
@@ -7033,6 +7037,106 @@ static void atcphy_fixed_ss_start(struct apple_atcphy *atcphy)
 			 ret);
 }
 
+/*
+ * Experiment for an already announced USB4 tunnel. Never initiate a
+ * controller reset here. Only change the order inside a host start for
+ * which the controller is already clamped and held in reset.
+ */
+static bool t8132_usb4_before_reset_release;
+module_param(t8132_usb4_before_reset_release, bool, 0444);
+MODULE_PARM_DESC(t8132_usb4_before_reset_release,
+		 "Experimental T8132 USB4 tunnel routing before USB host reset release");
+
+static bool atcphy_early_tunnel_enabled(struct apple_atcphy *atcphy)
+{
+	if (IS_ENABLED(CONFIG_PHY_APPLE_ATC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(atcphy_early_tunnel_enabled, atcphy);
+
+	return t8132_usb4_before_reset_release;
+}
+
+static bool atcphy_t8132_mux_matches(struct apple_atcphy *atcphy, u32 data, u32 clk)
+{
+	u32 mux;
+
+	if (IS_ENABLED(CONFIG_PHY_APPLE_ATC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(atcphy_t8132_mux_matches, atcphy, data, clk);
+
+	mux = readl(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL);
+	return FIELD_GET(PIPEHANDLER_MUX_CTRL_CLK_T8103, mux) == clk &&
+	       FIELD_GET(PIPEHANDLER_MUX_CTRL_DATA_T8103, mux) == data;
+}
+
+static int atcphy_t8132_tunnel_before_release(struct apple_atcphy *atcphy)
+{
+	const u32 reset = PIPEHANDLER_AON_GEN_DWC3_RESET_N;
+	const u32 clamp = PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN;
+	const u32 rx = PIPEHANDLER_OVERRIDE_RXVALID | PIPEHANDLER_OVERRIDE_RXDETECT;
+	const u32 detect = PIPEHANDLER_OVERRIDE_VAL_RXDETECT0 |
+			   PIPEHANDLER_OVERRIDE_VAL_RXDETECT1;
+	void __iomem *ph = atcphy->regs.pipehandler;
+	const u32 host = USB2PHY_SIG_HOST_T8132;
+	u32 saved;
+	bool routed;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (atcphy->early_tunnel_park_failed)
+		return -EIO;
+	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 || !atcphy->cio_usb3_tunnel ||
+	    !atcphy_early_tunnel_enabled(atcphy))
+		return 0;
+
+	if (!atcphy->t8132_ss || !atcphy->t8132_common_owned || !atcphy->cio_tunables ||
+	    !atcphy_mode_is_cio(atcphy->mode) || atcphy->mode != atcphy->typec_mode ||
+	    atcphy->fixed_usb2 || atcphy->fixed_ss || atcphy->usb2_device ||
+	    atcphy->host_active || atcphy->dwc3_running || atcphy->mode_dirty ||
+	    atcphy->pipe_pending || atcphy->pipe_dirty || atcphy->t8132_failed ||
+	    atcphy->t8132_suspended || atcphy->cio_sleep.prepared ||
+	    atcphy->usb_off_pending || READ_ONCE(atcphy->sleep_dead) ||
+	    READ_ONCE(atcphy->pd_was_off) ||
+	    atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY)
+		return 0;
+
+	if ((readl(atcphy->regs.usb2phy + USB2PHY_SIG) & host) != host ||
+	    (readl(ph + PIPEHANDLER_AON_GEN) & (reset | clamp)) != clamp ||
+	    (readl(ph + PIPEHANDLER_LOCK_REQ) & PIPEHANDLER_LOCK_EN) ||
+	    (readl(ph + PIPEHANDLER_LOCK_ACK) & PIPEHANDLER_LOCK_EN) ||
+	    (readl(ph + PIPEHANDLER_OVERRIDE) & rx) ||
+	    !atcphy_t8132_mux_matches(atcphy, PIPEHANDLER_MUX_CTRL_DATA_DUMMY,
+				       PIPEHANDLER_MUX_CTRL_CLK_DUMMY))
+		return 0;
+
+	/* The controller is stopped. There is no running host to lock. */
+	saved = readl(ph + PIPEHANDLER_OVERRIDE_VALUES) & detect;
+	clear32(ph + PIPEHANDLER_OVERRIDE_VALUES, detect);
+	set32(ph + PIPEHANDLER_OVERRIDE, rx);
+	atcphy_pipehandler_set_mux(atcphy, PIPEHANDLER_MUX_CTRL_DATA_USB4,
+				   PIPEHANDLER_MUX_CTRL_CLK_USB4);
+	routed = atcphy_t8132_mux_matches(atcphy, PIPEHANDLER_MUX_CTRL_DATA_USB4,
+					   PIPEHANDLER_MUX_CTRL_CLK_USB4);
+	if (!routed)
+		atcphy_pipehandler_set_mux(atcphy, PIPEHANDLER_MUX_CTRL_DATA_DUMMY,
+					   PIPEHANDLER_MUX_CTRL_CLK_DUMMY);
+	clear32(ph + PIPEHANDLER_OVERRIDE, rx);
+	mask32(ph + PIPEHANDLER_OVERRIDE_VALUES, detect, saved);
+
+	if (!routed) {
+		if (atcphy_t8132_mux_matches(atcphy, PIPEHANDLER_MUX_CTRL_DATA_DUMMY,
+					     PIPEHANDLER_MUX_CTRL_CLK_DUMMY)) {
+			dev_warn(atcphy->dev, "USB4 early PIPE readback failed, parked\n");
+			return 0;
+		}
+		atcphy->t8132_failed = true;
+		atcphy->mode_dirty = true;
+		atcphy->early_tunnel_park_failed = true;
+		dev_err(atcphy->dev, "USB4 PIPE park unconfirmed, keeping reset\n");
+		return -EIO;
+	}
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB4;
+	dev_info(atcphy->dev, "USB4 PIPE selected before host reset release\n");
+	return 0;
+}
+
 static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_atcphy *atcphy = container_of(rcdev, struct apple_atcphy, rcdev);
@@ -7056,6 +7160,10 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 
 	if (atcphy->fixed_ss)
 		atcphy_fixed_ss_start(atcphy);
+
+	ret = atcphy_t8132_tunnel_before_release(atcphy);
+	if (ret)
+		return ret;
 
 	clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
 		PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
@@ -10900,9 +11008,9 @@ static int atcphy_suspend(struct device *dev)
 /*
  * Route the PIPE to what the CIO mode needs now: the USB4 router while it carries the
  * controller's USB3, the dummy backend otherwise. Only a running host has its PIPE routed
- * here; a host that starts later takes the same route from atcphy_usb3_set_mode(), and one
- * that stops parks it (atcphy_usb3_power_off()). Both also keep the domain powered, so the
- * PIPE handler can be written.
+ * here. A later host takes its route on reset release or atcphy_usb3_set_mode().
+ * A host that stops parks it (atcphy_usb3_power_off()). The controller holds
+ * the domain powered from reset release, so the PIPE handler can be written.
  */
 static int atcphy_usb3_tunnel_route_locked(struct apple_atcphy *atcphy)
 {
@@ -10911,7 +11019,13 @@ static int atcphy_usb3_tunnel_route_locked(struct apple_atcphy *atcphy)
 
 	lockdep_assert_held(&atcphy->lock);
 	if (!atcphy_mode_is_cio(atcphy->mode) || atcphy->mode_dirty || atcphy->t8132_failed ||
-	    !atcphy->host_active || atcphy->pipe_pending || atcphy->cio_sleep.prepared)
+	    atcphy->pipe_pending || atcphy->cio_sleep.prepared)
+		return 0;
+	/* An early PIPE may need parking before the controller sets its role. */
+	if (!atcphy->host_active &&
+	    !(atcphy->dwc3_running && !atcphy->cio_usb3_tunnel &&
+	      atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB4 &&
+	      atcphy_early_tunnel_enabled(atcphy)))
 		return 0;
 	want = atcphy_pipe_state_for(atcphy, atcphy->mode);
 	if (atcphy->pipe_state == want)
