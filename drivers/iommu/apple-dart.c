@@ -11515,7 +11515,7 @@ static int apple_dart_hib_restore_noirq(struct device *dev)
 
 	if (!dart->tunneled && dart->tunables)
 		apple_dart_apply_own_tunables(dart);
-	ret = __apple_dart_hw_finish_reset(dart, true);
+	ret = __apple_dart_hw_finish_reset(dart, true, NULL);
 	apple_dart_dapf_replay(dart, dart->restore_on_power_up);
 	if (dart->resume_tunables)
 		apple_dart_apply_tunables(dart, dart->resume_tunables);
