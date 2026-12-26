@@ -452,7 +452,7 @@ struct apple_dart {
 	bool pmp_wake_gated;
 	/* TLB commands written, counted under the lock: see apple_dart_t8110_tlb_wait(). */
 	unsigned long tlb_commands;
-	/* A locked DART a display subsystem scans out through: apple_dart_display_scanout(). */
+	/* A locked DART a display subsystem scans out through: apple_dart_probe_scanout(). */
 	bool display_scanout;
 	/*
 	 * System sleep or a failed restore left the ISP host streams' registers
