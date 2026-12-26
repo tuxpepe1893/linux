@@ -7692,6 +7692,7 @@ static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode targe
 {
 	enum atcphy_mode requested_mode = target_mode;
 	enum atcphy_mode saved_mode = requested_mode;
+	enum atcphy_mode old_mode = atcphy->mode;
 	int ret;
 
 	lockdep_assert_held(&atcphy->lock);
@@ -7811,6 +7812,14 @@ static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode targe
 	ret = atcphy_configure(atcphy, target_mode);
 	if (ret)
 		return ret;
+	/*
+	 * A stopped host can have an announced tunnel while the PIPE is
+	 * still parked. A successful USB4 <-> TBT switch replaced its link
+	 * just as surely as one that first parked a routed PIPE above.
+	 */
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && old_mode != target_mode &&
+	    atcphy_mode_is_cio(old_mode) && atcphy_mode_is_cio(target_mode))
+		atcphy->cio_usb3_tunnel = false;
 	if (atcphy->t8103_usb3_retry) {
 		if (atcphy_pipe_state_for(atcphy, target_mode) == ATCPHY_PIPEHANDLER_STATE_USB3)
 			return atcphy_configure_pipehandler(atcphy, false);
