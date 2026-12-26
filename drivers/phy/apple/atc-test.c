@@ -2754,7 +2754,56 @@ static void atcphy_test_t8132_usb3_tunnel_cable_change(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy->cio_usb3_tunnel);
 }
 
+static int atcphy_test_tunnel_refuse(struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	lockdep_assert_held(&atcphy->lock);
+	return -EBUSY;
+}
+
+/* A hub can announce the tunnel before the port controller starts. */
+static void atcphy_test_t8132_tunnel_while_parked(struct kunit *test)
+{
+	struct atcphy_test_usb3_tunnel *calls;
+	struct apple_atcphy *atcphy;
+	struct phy *cio;
+
+	atcphy = atcphy_test_alloc_t8132_cio(test, &cio);
+	calls = test->priv;
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_tunnel_configure);
+	KUNIT_ASSERT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), 0);
+	KUNIT_ASSERT_TRUE(test, atcphy->cio_usb3_tunnel);
+	KUNIT_ASSERT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+
+	/* The original link survives both a repeat and a rejected switch. */
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_mux_switch(atcphy, APPLE_ATCPHY_MODE_USB4), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->cio_usb3_tunnel);
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_tunnel_refuse);
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_mux_switch(atcphy, APPLE_ATCPHY_MODE_TBT), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, atcphy->cio_usb3_tunnel);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB4);
+
+	/* A completed USB4 -> TBT change replaces the link, even while parked. */
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_tunnel_configure);
+	scoped_guard(mutex, &atcphy->lock) {
+		KUNIT_EXPECT_EQ(test, atcphy_mux_switch(atcphy, APPLE_ATCPHY_MODE_TBT), 0);
+		KUNIT_EXPECT_FALSE(test, atcphy->cio_usb3_tunnel);
+		KUNIT_EXPECT_EQ(test, atcphy_usb3_route(atcphy, true), 0);
+	}
+	KUNIT_EXPECT_EQ(test, calls->usb4, 0U);
+	KUNIT_EXPECT_EQ(test, calls->dummy, 0U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+
+	/* A fresh request on the new link is still honored. */
+	atcphy->host_active = true;
+	KUNIT_ASSERT_EQ(test, apple_atcphy_cio_usb3_tunnel(cio, true), 0);
+	KUNIT_EXPECT_EQ(test, calls->usb4, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB4);
+}
+
 static struct kunit_case atcphy_t8132_usb3_tunnel_test_cases[] = {
+	KUNIT_CASE(atcphy_test_t8132_tunnel_while_parked),
 	KUNIT_CASE(atcphy_test_t8132_pipe_state_for),
 	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_handles),
 	KUNIT_CASE(atcphy_test_t8132_usb3_tunnel_pipe),
