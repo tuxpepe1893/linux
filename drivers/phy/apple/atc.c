@@ -1771,19 +1771,22 @@ static bool atcphy_cio_can_hold(const struct apple_atcphy *atcphy)
 }
 
 /*
- * The PIPE backend a mode needs. In CIO, T8132 keeps its PIPE on the dummy
- * backend until the host router's USB3 tunnel is up, and goes back there
- * before the tunnel goes (apple_atcphy_cio_usb3_tunnel()), as the T6040 PHY
- * does. Routed to the USB4 side with no tunnel behind it, the controller's
- * SuperSpeed port keeps detecting a link it cannot train, and the lock
- * handshake on the way back times out.
+ * T8132: an announcement belongs to the current CIO connection, while PIPE
+ * selection belongs to one host start. Only the pre-release hook can select
+ * the router. Keep that selection for the same mode. A later announcement,
+ * skipped guard or verified rollback must leave the host on USB2 until a
+ * normal start can try again. Never ask a running controller to switch up.
  */
 static enum atcphy_pipehandler_state
 atcphy_pipe_state_for(const struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && atcphy_mode_is_cio(mode))
-		return atcphy->cio_usb3_tunnel ? ATCPHY_PIPEHANDLER_STATE_USB4 :
-						 ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && atcphy_mode_is_cio(mode)) {
+		if (atcphy->cio_usb3_tunnel && atcphy->mode == mode &&
+		    atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB4 &&
+		    !atcphy->pipe_pending)
+			return ATCPHY_PIPEHANDLER_STATE_USB4;
+		return ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	}
 	return atcphy_modes[mode].pipehandler_state;
 }
 
@@ -2366,6 +2369,9 @@ static int atcphy_configure_pipehandler(struct apple_atcphy *atcphy, bool host)
 		ret = atcphy_configure_pipehandler_usb3(atcphy, host_bist);
 		break;
 	case ATCPHY_PIPEHANDLER_STATE_USB4:
+		/* Already selected under reset. Leave it there even on a forced replay. */
+		if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
+			return 0;
 		ret = atcphy_configure_pipehandler_usb4(atcphy);
 		break;
 	case ATCPHY_PIPEHANDLER_STATE_DUMMY:
@@ -7045,7 +7051,7 @@ static void atcphy_fixed_ss_start(struct apple_atcphy *atcphy)
 static bool t8132_usb4_before_reset_release;
 module_param(t8132_usb4_before_reset_release, bool, 0444);
 MODULE_PARM_DESC(t8132_usb4_before_reset_release,
-		 "Experimental T8132 USB4 tunnel routing before USB host reset release");
+		 "Allow T8132 USB3 tunnel selection only before USB host reset release");
 
 static bool atcphy_early_tunnel_enabled(struct apple_atcphy *atcphy)
 {
@@ -11006,36 +11012,21 @@ static int atcphy_suspend(struct device *dev)
 }
 
 /*
- * Route the PIPE to what the CIO mode needs now: the USB4 router while it carries the
- * controller's USB3, the dummy backend otherwise. Only a running host has its PIPE routed
- * here. A later host takes its route on reset release or atcphy_usb3_set_mode().
- * A host that stops parks it (atcphy_usb3_power_off()). The controller holds
- * the domain powered from reset release, so the PIPE handler can be written.
+ * A tunnel may go away between reset release and host role selection.
+ * Park such a route on the same terms as the running host's route.
  */
-static int atcphy_usb3_tunnel_route_locked(struct apple_atcphy *atcphy)
+static int atcphy_usb3_tunnel_park_locked(struct apple_atcphy *atcphy)
 {
-	enum atcphy_pipehandler_state want;
 	int ret;
 
 	lockdep_assert_held(&atcphy->lock);
 	if (!atcphy_mode_is_cio(atcphy->mode) || atcphy->mode_dirty || atcphy->t8132_failed ||
-	    atcphy->pipe_pending || atcphy->cio_sleep.prepared)
+	    atcphy->pipe_pending || atcphy->cio_sleep.prepared ||
+	    atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_USB4)
 		return 0;
-	/* An early PIPE may need parking before the controller sets its role. */
 	if (!atcphy->host_active &&
-	    !(atcphy->dwc3_running && !atcphy->cio_usb3_tunnel &&
-	      atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB4 &&
-	      atcphy_early_tunnel_enabled(atcphy)))
+	    !(atcphy->dwc3_running && atcphy_early_tunnel_enabled(atcphy)))
 		return 0;
-	want = atcphy_pipe_state_for(atcphy, atcphy->mode);
-	if (atcphy->pipe_state == want)
-		return 0;
-	if (want == ATCPHY_PIPEHANDLER_STATE_USB4) {
-		ret = atcphy_configure_pipehandler(atcphy, true);
-		if (!ret)
-			dev_info(atcphy->dev, "USB3 PIPE on the USB4 router\n");
-		return ret;
-	}
 	ret = atcphy_park_pipehandler(atcphy, false);
 	if (!ret)
 		dev_info(atcphy->dev, "USB3 PIPE back on the dummy PHY\n");
@@ -11043,10 +11034,10 @@ static int atcphy_usb3_tunnel_route_locked(struct apple_atcphy *atcphy)
 }
 
 /*
- * The USB4 router's view of a T8132 port (@phy is the router's "cio" PHY): its USB3
- * tunnel for the port's USB controller is up (@on) or about to go. The controller's PIPE
- * follows. -EAGAIN when @on and the PHY is not in a CIO mode; -ENODEV when @phy is not a
- * T8132 Type-C PHY.
+ * The router reports an available tunnel, not a trained USB3 link. Retain
+ * that request through a normal stop and start on the same connection. The
+ * optional pre-release hook alone can commit it. The callback never resets
+ * a live host, schedules work or waits for the role switch.
  */
 int apple_atcphy_cio_usb3_tunnel(struct phy *phy, bool on)
 {
@@ -11059,8 +11050,15 @@ int apple_atcphy_cio_usb3_tunnel(struct phy *phy, bool on)
 		return -EAGAIN;
 	if (atcphy->cio_usb3_tunnel == on)
 		return 0;
+	/* A previous tunnel still owes its park. Do not adopt its selection. */
+	if (on && atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB4)
+		return -EAGAIN;
 	atcphy->cio_usb3_tunnel = on;
-	return atcphy_usb3_tunnel_route_locked(atcphy);
+	if (!on)
+		return atcphy_usb3_tunnel_park_locked(atcphy);
+	dev_dbg(atcphy->dev, "T8132 USB3 tunnel pending: running=%u host=%u\n",
+		atcphy->dwc3_running, atcphy->host_active);
+	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_atcphy_cio_usb3_tunnel);
 
