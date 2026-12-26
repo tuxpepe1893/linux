@@ -1192,8 +1192,13 @@ static int apple_dart_hw_write_ttbr_retry(struct apple_dart *dart, u32 val,
 	if (apple_gl2_dma_dart_active() && !dart->gl2_unmediated) {
 		ret = apple_dart_writel_checked_quiet_eagain(dart, val, offset);
 		if (ret == -EAGAIN) {
-			(void)apple_dart_invalidate_each_stream(dart);
+			int drain = apple_dart_invalidate_each_stream(dart);
+
 			ret = apple_dart_writel_checked(dart, val, offset);
+			if (!val && dart->dev)
+				dev_info_ratelimited(dart->dev,
+						     "GL2 TTBR clear off=%#x drain=%d retry=%d\n",
+						     offset, drain, ret);
 		}
 		return ret;
 	}
