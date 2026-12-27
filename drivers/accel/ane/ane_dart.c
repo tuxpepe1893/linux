@@ -45,6 +45,24 @@ module_param(dart_contain, bool, 0444);
 MODULE_PARM_DESC(dart_contain,
 		 "Mask ANE DART fault IRQs during a job and restore the stream after a fault (default: on)");
 
+/*
+ * Keep the private DART mapping read-only under GL2. The provider owns
+ * invalidation and retirement errors. Its flush callback returns void,
+ * so reject a missing callback or an invalid stream locally.
+ */
+static int ane_dart_flush_domain(struct ane_device *ane)
+{
+	int i;
+
+	if (!ane->domain->ops->flush_iotlb_all)
+		return -EIO;
+	iommu_flush_iotlb_all(ane->domain);
+	for (i = 0; i < ane->dart_count; i++)
+		if (ane->darts[i].sid >= 32)
+			return -EIO;
+	return 0;
+}
+
 int ane_dart_init(struct ane_device *ane)
 {
 	struct device_node *np = ane->dev->of_node;
@@ -62,6 +80,7 @@ int ane_dart_init(struct ane_device *ane)
 		struct resource *res;
 		struct ane_dart *dart;
 		void __iomem *regs;
+		u32 sid;
 		int irq;
 
 		if (of_parse_phandle_with_args(np, "iommus", "#iommu-cells",
@@ -76,9 +95,12 @@ int ane_dart_init(struct ane_device *ane)
 			of_node_put(args.np);
 			continue;
 		}
+		sid = args.args_count ? args.args[0] : 0;
 		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 		irq = platform_get_irq(pdev, 0);
-		if (!res || irq < 0) {
+		if (!res ||
+		    resource_size(res) < DART_ERROR_ADDR_HI + sizeof(u32) ||
+		    irq <= 0 || sid >= 32) {
 			put_device(&pdev->dev);
 			of_node_put(args.np);
 			continue;
@@ -92,7 +114,7 @@ int ane_dart_init(struct ane_device *ane)
 		dart = &ane->darts[ane->dart_count++];
 		dart->regs = regs;
 		dart->irq = irq;
-		dart->sid = args.args_count ? args.args[0] : 0;
+		dart->sid = sid;
 		dart->masked = false;
 		dev_dbg(ane->dev, "DART containment: %pOFn sid %u irq %d\n",
 			args.np, dart->sid, irq);
@@ -270,7 +292,7 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	int ret;
 
 	lockdep_assert_held(&ane->engine_lock);
-	if (ane->shift >= BITS_PER_LONG)
+	if (!ane->shift || ane->shift > PAGE_SHIFT || ane->shift >= BITS_PER_LONG)
 		return -EINVAL;
 	page_size = BIT_ULL(ane->shift);
 	page = ane_dart_alloc_scratch_page();
@@ -301,6 +323,13 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	ret = iommu_map(ane->domain, iova, page_to_phys(page),
 			page_size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
 	if (ret) {
+		/*
+		 * Do not return -ETIMEDOUT: ane_tm_execute() reserves it for a
+		 * hung job with no finish event, which wedges M1 until reboot
+		 * when recovery_unproven is set.
+		 */
+		if (ret == -ETIMEDOUT)
+			ret = -EIO;
 		if (node) {
 			drm_mm_remove_node(node);
 			kfree(node);
@@ -315,8 +344,7 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	mutex_unlock(&ane->iommu_lock);
 	dev_dbg(ane->dev, "fault drain: page at %#llx in %s\n", iova,
 		host ? "an unmapped buffer's range" : "a hole");
-	iommu_flush_iotlb_all(ane->domain);
-	return 0;
+	return ane_dart_flush_domain(ane);
 
 refuse:
 	mutex_unlock(&ane->iommu_lock);
@@ -324,15 +352,20 @@ refuse:
 	dev_dbg(ane->dev, "fault drain refused at %#llx: %d\n", iova, ret);
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(ane_dart_drain_fault);
 
 void ane_dart_release_scratch(struct ane_device *ane,
 			      struct ane_dart_scratch *scratch, int pages)
 {
+	struct drm_mm_node *nodes_to_free[ANE_DART_SCRATCH_MAX];
+	struct page *to_free[ANE_DART_SCRATCH_MAX];
+	int i, nnodes = 0, nfree = 0, inv_ret;
 	u64 page_size;
-	int i;
 
-	if (!scratch || pages <= 0 || ane->shift >= BITS_PER_LONG)
+	if (!scratch || pages <= 0 || !ane->shift || ane->shift > PAGE_SHIFT ||
+	    ane->shift >= BITS_PER_LONG)
 		return;
+	pages = min(pages, ANE_DART_SCRATCH_MAX);
 	page_size = BIT_ULL(ane->shift);
 	mutex_lock(&ane->iommu_lock);
 	for (i = 0; i < pages; i++) {
@@ -340,21 +373,48 @@ void ane_dart_release_scratch(struct ane_device *ane,
 
 		unmapped = iommu_unmap(ane->domain, scratch[i].iova,
 				       page_size);
-		if (unmapped != page_size)
+		if (unmapped != page_size) {
+			/*
+			 * Retain the backing page and any dedicated scratch
+			 * drm_mm node fail-closed so a live PTE cannot DMA
+			 * into freed RAM; for host-backed entries, the host
+			 * BO owns the drm_mm node.
+			 */
 			dev_err(ane->dev,
-				"scratch unmap short at %#llx: %zu\n",
+				"scratch unmap short at %#llx: %zu; retaining range\n",
 				scratch[i].iova, unmapped);
-		if (scratch[i].node) {
-			drm_mm_remove_node(scratch[i].node);
-			kfree(scratch[i].node);
+			scratch[i].node = NULL;
+			scratch[i].host = NULL;
+			scratch[i].page = NULL;
+			continue;
 		}
-		scratch[i].node = NULL;
+		if (scratch[i].node) {
+			nodes_to_free[nnodes++] = scratch[i].node;
+			scratch[i].node = NULL;
+		}
 		scratch[i].host = NULL;
 		if (scratch[i].page) {
-			__free_page(scratch[i].page);
+			to_free[nfree++] = scratch[i].page;
 			scratch[i].page = NULL;
 		}
 	}
 	mutex_unlock(&ane->iommu_lock);
-	iommu_flush_iotlb_all(ane->domain);
+	inv_ret = ane_dart_flush_domain(ane);
+	if (inv_ret) {
+		dev_err(ane->dev,
+			"DART TLB invalidate failed (%d) during scratch release; retaining %d node(s) and %d page(s)\n",
+			inv_ret, nnodes, nfree);
+		return;
+	}
+	if (nnodes) {
+		mutex_lock(&ane->iommu_lock);
+		for (i = 0; i < nnodes; i++)
+			drm_mm_remove_node(nodes_to_free[i]);
+		mutex_unlock(&ane->iommu_lock);
+		for (i = 0; i < nnodes; i++)
+			kfree(nodes_to_free[i]);
+	}
+	for (i = 0; i < nfree; i++)
+		__free_page(to_free[i]);
 }
+EXPORT_SYMBOL_IF_KUNIT(ane_dart_release_scratch);
