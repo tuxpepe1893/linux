@@ -95,6 +95,7 @@ static void kfree(const void *p) { free((void *)p); }
 #define bphy_err(...) ((void)0)
 #define brcmf_err(...) ((void)0)
 #define brcmf_dbg(...) ((void)0)
+#define wiphy_dbg(...) ((void)0)
 #define CHSPEC_IS6G(ch) (((ch)&0xf000)==0x4000)
 #define CHSPEC_IS5G(ch) (((ch)&0xf000)==0xc000)
 #define test_bit(n,p) ((*(p)&BIT(n))!=0)

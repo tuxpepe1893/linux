@@ -9,6 +9,20 @@
 #define BRCMF_ESCAN_TIMER_INTERVAL_MS	10000
 #define BRCMF_ESCAN_TIMER_MAX_MS		60000
 
+/* Optional timing experiment on a shared radio. Never shorten a timeout,
+ * or extend a short targeted scan. Cap both the increment and the new
+ * deadline before addition, even for an oversized module parameter.
+ */
+static inline unsigned int
+brcmf_awdl_scan_timeout_ms(unsigned int base, unsigned int extra)
+{
+	if (base <= BRCMF_ESCAN_TIMER_INTERVAL_MS || base >= 30000)
+		return base;
+
+	return base + min_t(unsigned int, extra,
+			    min_t(unsigned int, 10000, 30000 - base));
+}
+
 static inline unsigned int
 brcmf_scan_timeout_ms(struct wiphy *wiphy,
 		      const struct cfg80211_scan_request *request)

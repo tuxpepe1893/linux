@@ -444,6 +444,7 @@ static int apple_dart_hw_set_ttbr(struct apple_dart_stream_map *stream_map,
 	return 0;
 }
 
+/* A later hard refusal must take precedence over a busy queue on resume. */
 static int apple_dart_hw_clear_ttbr(struct apple_dart_stream_map *stream_map,
 				    u8 idx)
 {
@@ -454,7 +455,8 @@ static int apple_dart_hw_clear_ttbr(struct apple_dart_stream_map *stream_map,
 		int err = apple_dart_hw_write_ttbr_retry(dart, 0,
 							 DART_TTBR(dart, sid, idx));
 
-		ret = ret ?: err;
+		if (err && (!ret || ret == -EAGAIN))
+			ret = err;
 	}
 	return ret;
 }
@@ -467,7 +469,8 @@ apple_dart_hw_clear_all_ttbrs(struct apple_dart_stream_map *stream_map)
 	for (i = 0; i < stream_map->dart->hw->ttbr_count; ++i) {
 		int err = apple_dart_hw_clear_ttbr(stream_map, i);
 
-		ret = ret ?: err;
+		if (err && (!ret || ret == -EAGAIN))
+			ret = err;
 	}
 	return ret;
 }
@@ -2622,6 +2625,17 @@ static int apple_dart_reset(struct apple_dart *dart, bool *finishing)
 	if (ret)
 		return ret;
 	ret = apple_dart_hw_clear_all_ttbrs(&stream_map);
+	/*
+	 * An early TTBR clear can exhaust its retry before later streams
+	 * drain the GL2 queue. On resume, complete a drain and replay the
+	 * clears once. Keep DMA disabled if either step still fails.
+	 */
+	if (ret == -EAGAIN && finishing && dart->state_saved &&
+	    apple_gl2_dma_dart_active() && !dart->gl2_unmediated) {
+		ret = apple_dart_invalidate_each_stream(dart);
+		if (!ret)
+			ret = apple_dart_hw_clear_all_ttbrs(&stream_map);
+	}
 	if (ret)
 		return ret;
 	ret = apple_dart_hw_apply_remaps(dart);
@@ -2877,10 +2891,22 @@ static void apple_dart_flush_writer_put(struct apple_dart *dart, int gate, bool 
 	spin_unlock_irqrestore(&dart->managed_lock, flags);
 }
 
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST) && defined(CONFIG_ARM64) && \
+	IS_ENABLED(CONFIG_APPLE_GL2_DMA_MEDIATION) && !defined(CONFIG_ARM64_APPLE_GL2_PTMON)
+#define APPLE_DART_KUNIT_VIRT_CALLERS
+/* Pass values only. No driver operation can be redirected by this observer. */
+static void apple_dart_kunit_note_flush(bool range, bool retiring, bool skip_wake)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_kunit_note_flush, range, retiring, skip_wake);
+}
+#endif
+
 /*
  * @retire, for a flush whose caller frees what was unmapped: a DART that fails
  * to publish or invalidate has its streams stopped, or is stuck. See
- * apple_dart_retire_check().
+ * apple_dart_retire_check(). When @retire is set, @skip_wake is ignored so a
+ * runtime-suspended GL2-mediated DART is woken and invalidated before freed
+ * pages return to the allocator.
  */
 static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 					   bool range, u64 first, u64 last,
@@ -2894,6 +2920,9 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 	int i, j, ret, published, gate, err = 0;
 	u64 start, end;
 
+#ifdef APPLE_DART_KUNIT_VIRT_CALLERS
+	apple_dart_kunit_note_flush(range, !!retire, skip_wake);
+#endif
 	if (domain->dcp)
 		return apple_dart_dcp_domain_flush(domain);
 	cfg = &io_pgtable_ops_to_pgtable(domain->pgtbl_ops)->cfg;
@@ -2941,16 +2970,19 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 			err = err ?: ret;
 			continue;
 		}
-		if (skip_wake && apple_gl2_dma_dart_active() &&
+		if (!retire && skip_wake && apple_gl2_dma_dart_active() &&
 		    !stream.dart->gl2_unmediated) {
 			ret = pm_runtime_get_if_active(stream.dart->dev);
 			if (ret == 0 && READ_ONCE(stream.dart->gl2_translation_off)) {
 				/*
-				 * Leave the DART runtime-suspended only when
-				 * translation was confirmed stopped on suspend;
-				 * the GL2 monitor keeps displaced frames pinned
-				 * until the DART next resumes or a quarantine-
-				 * full unmap wakes it explicitly.
+				 * Leave the DART runtime-suspended only for
+				 * non-retiring flushes when translation was
+				 * confirmed stopped on suspend. Retiring
+				 * unmaps must wake the DART and invalidate
+				 * before Linux frees pages back to the buddy
+				 * allocator; otherwise displaced leaves stay
+				 * pinned in the GL2 monitor's tlbi_pins[] and
+				 * later RETYPE fails with -EBUSY.
 				 */
 				WRITE_ONCE(stream.dart->gl2_tlbi_pending, true);
 				apple_dart_sleep_writer_put(stream.dart, gate);
@@ -3049,7 +3081,8 @@ static void apple_dart_flush_iotlb_all(struct iommu_domain *domain)
 
 	apple_dart_v27_domain_hold(dart_domain);
 	(void)apple_dart_domain_flush_tlb_range(dart_domain, false, 0, 0,
-						retiring ? &retire : NULL, true);
+						retiring ? &retire : NULL,
+						!retiring);
 	apple_dart_v27_domain_drop(dart_domain);
 	apple_dart_retire_check(dart_domain, &retire);
 }
@@ -3062,7 +3095,8 @@ static void apple_dart_iotlb_sync(struct iommu_domain *domain,
 
 	apple_dart_v27_domain_hold(dart_domain);
 	(void)apple_dart_domain_flush_tlb_range(dart_domain, gather->start <= gather->end,
-						gather->start, gather->end, &retire, true);
+						gather->start, gather->end,
+						&retire, false);
 	apple_dart_v27_domain_drop(dart_domain);
 	apple_dart_retire_check(dart_domain, &retire);
 }
@@ -7459,6 +7493,30 @@ static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
 }
 
 /*
+ * T8132 uses its own master compatible. Before platform population,
+ * gate_t8132_v27_display_iommus() lists the admitted scanout DARTs on
+ * that master. The firmware DARTs belong to the DCP nodes themselves.
+ * Only change eligibility for the bounded range invalidate wait at probe.
+ * Keep the hibernation reimport decision and borrowed tables unchanged.
+ */
+static bool apple_dart_probe_scanout(struct device_node *np, bool locked, bool t8132_v27)
+{
+	if (!locked)
+		return false;
+
+	if (t8132_v27) {
+		for_each_compatible_node_scoped(display, NULL, "apple,t8132-display-subsystem") {
+			if (of_device_is_available(display) &&
+			    apple_dart_np_is_iommu_of(display, np))
+				return true;
+		}
+	}
+
+	/* A staged display gate may still hold the generic master disabled. */
+	return apple_dart_display_scanout(np, false);
+}
+
+/*
  * A display processor (a node named dcp, internal or external, whatever its
  * compatible), one of its children such as PIODMA, or the display subsystem.
  */
@@ -8529,11 +8587,8 @@ params_done:
 				    &dart->sleep_restore_late);
 	/* Reserved table-page lifetime requires the matched three-level loader. */
 	dart->fw_handoff = apple_dart_fw_handoff_enabled(dart);
-	/*
-	 * Only a locked DART takes the range invalidates apple_dart_t8110_tlb_wait()
-	 * waits out. The display subsystem may still be held back as disabled here.
-	 */
-	dart->display_scanout = dart->locked && apple_dart_display_scanout(dev->of_node, false);
+	dart->display_scanout = apple_dart_probe_scanout(dev->of_node, dart->locked,
+							 t8132_dcp || t8132_dcpext);
 	/* Locked DART TCR_4LEVEL bits are immutable after boot; cache them while powered. */
 	if (dart->locked && !dart->cold_gen3 && dart->hw->tcr_4level) {
 		unsigned int sid;
@@ -9708,8 +9763,9 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	apple_dart_save_state(dart);
 	/*
 	 * On normal runtime suspend of a mediated DART, stop every stream and
-	 * flush before marking translation off so unmaps may safely defer TLBI
-	 * even if a sibling holds the shared PMGR power domain powered on.
+	 * flush before marking translation off so non-retiring flushes may
+	 * safely defer TLBI even if a sibling holds the shared PMGR power
+	 * domain powered on.
 	 */
 	if (apple_gl2_dma_dart_active() && !dart->gl2_unmediated &&
 	    !dart->locked && pm_suspend_target_state == PM_SUSPEND_ON) {
@@ -10837,7 +10893,7 @@ static int apple_dart_hib_restore_noirq(struct device *dev)
 
 	if (!dart->tunneled && dart->tunables)
 		apple_dart_apply_own_tunables(dart);
-	ret = __apple_dart_hw_finish_reset(dart, true);
+	ret = __apple_dart_hw_finish_reset(dart, true, NULL);
 	apple_dart_dapf_replay(dart, dart->restore_on_power_up);
 	if (dart->resume_tunables)
 		apple_dart_apply_tunables(dart, dart->resume_tunables);

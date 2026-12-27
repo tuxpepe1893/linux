@@ -409,7 +409,7 @@ jobs:
   # job can write to it, and runs nothing from the repository except oci-cache.
   save-objects:
     needs: build
-    if: ${{ !cancelled() && needs.build.outputs.packed != '' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    if: ${{ github.repository == 'aurora-silicon/linux' && !cancelled() && needs.build.outputs.packed != '' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Without it, later builds are only slower. That is no reason to fail this one.
@@ -675,7 +675,8 @@ jobs:
   publish:
     needs: [plan, build, smoke]
     if: >-
-      ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' &&
+      ${{ github.repository == 'aurora-silicon/linux' &&
+      !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' &&
       needs.smoke.result == 'success' && needs.plan.outputs.channel != 'none' &&
       needs.plan.outputs.native == 'true' &&
       needs.plan.outputs.build == 'true' &&

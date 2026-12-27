@@ -230,35 +230,11 @@ static int dart_init_pte(struct dart_io_pgtable *data,
 
 	pte |= APPLE_DART_PTE_VALID;
 
-	if (dart_gl2_mediated(data)) {
-		bool allow_mmio = !!(iommu_prot & IOMMU_MMIO);
-		int done = 0;
-
-		while (done < num_entries) {
-			u32 chunk = min_t(u32, num_entries - done,
-					  APPLE_GL2_DART_MAX_RANGE);
-			int ret;
-
-			ret = apple_gl2_dma_dart_write_range(
-				__pa(leaf_table), map_idx_start + done, chunk,
-				pte | paddr_to_iopte(paddr + done * sz, data),
-				sz, false, allow_mmio, NULL);
-			if (ret) {
-				while (done > 0) {
-					u32 rb = min_t(u32, done,
-						       APPLE_GL2_DART_MAX_RANGE);
-					done -= rb;
-					apple_gl2_dma_dart_write_range(
-						__pa(leaf_table),
-						map_idx_start + done, rb,
-						0, 0, true, false, NULL);
-				}
-				return ret;
-			}
-			done += chunk;
-		}
-		return 0;
-	}
+	if (dart_gl2_mediated(data))
+		return apple_gl2_dma_dart_write_range(
+			__pa(leaf_table), map_idx_start, num_entries,
+			pte | paddr_to_iopte(paddr, data), sz, false,
+			!!(iommu_prot & IOMMU_MMIO), NULL);
 
 	for (i = 0; i < num_entries; i++)
 		dart_write_pte(&ptep[i],
@@ -454,6 +430,13 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 	ias_entries = ((1ULL << cfg->ias) - (iova & ~(pgsize - 1))) >> __ffs(pgsize);
 	max_entries = min_t(size_t, DART_PTES_PER_TABLE(data) - map_idx_start,
 			    ias_entries);
+	/*
+	 * Report each successful GL2 write to the IOMMU core. If a later
+	 * write fails, the core rolls back the entire mapped prefix through
+	 * the normal unmap, quarantine retry and IOTLB sync paths.
+	 */
+	if (dart_gl2_mediated(data))
+		max_entries = min_t(size_t, max_entries, APPLE_GL2_DART_MAX_RANGE);
 	num_entries = min_t(size_t, pgcount, max_entries);
 	ret = dart_init_pte(data, iova, paddr, prot, iommu_prot, num_entries,
 			    ptep, map_idx_start);
@@ -474,8 +457,9 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
  * deferred-TLBI quarantine table may be smaller than APPLE_GL2_DART_MAX_RANGE
  * (e.g. 64 vs 512) or filled by prior chunks / other DARTs, returning -EAGAIN
  * before mutating. Flush this domain's IOTLB on every -EAGAIN retry (up to a
- * bounded count), retrying the same chunk once before halving down to 1, so
- * large unmaps complete without leaking DMA-pinned pages.
+ * bounded count), retrying the initial chunk once after the first flush and
+ * then halving immediately down to 1 so 16 flushes cover 512 -> 1 as well as
+ * 64 -> 1 without leaking DMA-pinned pages.
  */
 #define DART_CLEAR_MAX_EAGAIN_FLUSHES	16
 
@@ -492,7 +476,7 @@ static int dart_clear_range_mediated(struct dart_io_pgtable *data,
 	while (done < count) {
 		u32 chunk = min_t(u32, count - done, max_chunk);
 		unsigned int flushes = 0;
-		bool flushed_this_chunk = false;
+		bool retried_initial = false;
 		int rc;
 
 		for (;;) {
@@ -505,17 +489,15 @@ static int dart_clear_range_mediated(struct dart_io_pgtable *data,
 				break;
 			io_pgtable_tlb_flush_all(&data->iop);
 			flushes++;
-			if (!flushed_this_chunk) {
-				/* Retry same chunk once after flushing quarantine. */
-				flushed_this_chunk = true;
+			if (!retried_initial) {
+				/* Retry initial chunk once after flushing quarantine. */
+				retried_initial = true;
 				continue;
 			}
-			if (chunk > 1) {
+			if (chunk > 1)
 				chunk >>= 1;
-				flushed_this_chunk = false;
-			} else {
+			else
 				cpu_relax();
-			}
 		}
 		if (rc) {
 			if (cleared_out)

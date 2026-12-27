@@ -1343,10 +1343,11 @@ static inline struct efi_mokvar_table_entry *efi_mokvar_entry_find(
 }
 #endif
 
-#ifdef CONFIG_EFI_PARAMS_FROM_FDT
+#ifdef CONFIG_EFI_RO_VARS_SNAPSHOT
 #define LINUX_EFI_RO_VARS_MAGIC		0x52564645U /* "EFVR" */
 #define LINUX_EFI_RO_VARS_VERSION	1U
-#define LINUX_EFI_RO_VARS_FLAG_TRUNCATED BIT(0)
+#define LINUX_EFI_RO_VARS_FLAG_TRUNCATED	BIT(0)
+#define LINUX_EFI_RO_VARS_FLAG_READ_ERROR	BIT(1)
 #define LINUX_EFI_RO_VARS_MAX_COUNT	1024U
 #define LINUX_EFI_RO_VARS_MAX_SIZE	SZ_1M
 #define LINUX_EFI_RO_VARS_NAME_LEN	512U
@@ -1372,9 +1373,11 @@ struct linux_efi_ro_var_entry {
 
 void __init efi_ro_vars_reserve(void);
 int __init efi_ro_vars_activate(void);
+void __init efi_ro_vars_free(void);
 #else
 static inline void efi_ro_vars_reserve(void) { }
 static inline int efi_ro_vars_activate(void) { return -ENOENT; }
+static inline void efi_ro_vars_free(void) { }
 #endif
 
 extern void efifb_setup_from_dmi(struct screen_info *si, const char *opt);

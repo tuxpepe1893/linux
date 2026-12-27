@@ -24,6 +24,42 @@
 			#iommu-cells = <1>;
 		};
 
+		t8132_disp: t8132-disp-iommu {
+			#iommu-cells = <1>;
+		};
+
+		t8132_ext: t8132-ext-iommu {
+			#iommu-cells = <1>;
+		};
+
+		t8132_fw: t8132-fw-iommu {
+			#iommu-cells = <1>;
+		};
+
+		t8132_off: t8132-off-iommu {
+			#iommu-cells = <1>;
+		};
+
+		t8132-display-subsystem {
+			compatible = "apple,t8132-display-subsystem", "apple,t8132-display-diagnostics";
+			iommus = <&t8132_disp 0>, <&t8132_ext 0>;
+		};
+
+		t8132-off-display-subsystem {
+			compatible = "apple,t8132-display-subsystem";
+			iommus = <&t8132_off 0>;
+			status = "disabled";
+		};
+
+		t8132-dcpext {
+			compatible = "apple,t8132-dcpext";
+			iommus = <&t8132_fw 23>;
+
+			piodma {
+				iommus = <&t8132_ext 16>;
+			};
+		};
+
 		display-subsystem {
 			compatible = "apple,display-subsystem";
 			iommus = <&disp 0>, <&ext_disp 0>;
