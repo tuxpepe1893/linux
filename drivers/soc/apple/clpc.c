@@ -128,6 +128,8 @@ enum apple_clpc_rail {
 #define APPLE_CLPC_GPU_CAP_MIN_DIV	4
 #define APPLE_CLPC_GPU_CAP_MAX_LEVEL \
 	(APPLE_CLPC_GPU_CAP_STEPS - APPLE_CLPC_GPU_CAP_STEPS / APPLE_CLPC_GPU_CAP_MIN_DIV)
+/* The reduction level the low-power profile holds without a power target to steer by */
+#define APPLE_CLPC_GPU_CAP_OPEN_LOOP_LEVEL	1
 
 /*
  * Low-battery AC adapter soft-cap policy constants:
@@ -446,7 +448,7 @@ struct apple_clpc {
 	struct apple_smc *smc;
 	/* The SMC key of the power reading the low-power profile holds */
 	smc_key power_key;
-	/* apple,low-power-gpu-cap: the limit caps the GPU's power budget first */
+	/* apple,low-power-gpu-cap: the low-power profile also limits the GPU */
 	bool gpu_power_cap;
 	/* apple,low-power-capacity-ceiling: scale ceiling by capacity-dmips-mhz */
 	bool low_power_capacity_ceiling;
@@ -701,7 +703,8 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap);
  * For GPU drivers that regulate performance by discrete state ceilings rather
  * than a firmware milliwatt budget: returns 0 when the GPU is not reduced,
  * rising up to *@max_level as the low-power profile or low-battery AC adapter
- * loop steps the GPU cap down to its minimum (whichever is stricter).
+ * loop steps the GPU cap down to its minimum (whichever is stricter). Without
+ * a power target to hold, the low-power profile keeps a fixed first step.
  *
  * Return: the current reduction level (0..*@max_level).
  */
@@ -1348,6 +1351,32 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	}
 }
 
+/*
+ * Map a cluster's current frequency to a 0..100 percent level for quartile
+ * selection. Several Apple Silicon clusters have hardware minimum OPPs at or
+ * above 25% of their top frequency (for example T8140 E 816/2424 MHz, T8132 E
+ * 900/2892 MHz, T6040/T6041 E 1020/2592 and P 1260/4512 MHz, and T8152 E
+ * 972/2940 and P/M 1440/4788 MHz), which would otherwise leave quartile 0
+ * unreachable at minimum clock. Treat a cluster running at or below its
+ * hardware minimum OPP (@min_freq = policy->cpuinfo.min_freq) as level 0
+ * (quartile 0), unless it is a single-OPP cluster (@min_freq >= @max_freq) or
+ * a frequency cap (@policy_max = policy->max) pins it to that minimum.
+ */
+static unsigned int apple_clpc_cluster_level(unsigned int cur,
+					     unsigned int min_freq,
+					     unsigned int policy_max,
+					     unsigned int max_freq)
+{
+	if (!max_freq)
+		return 0;
+	if (min_freq && cur <= min_freq &&
+	    min_freq < policy_max && min_freq < max_freq)
+		return 0;
+	if (cur >= max_freq)
+		return 100;
+	return div64_u64((u64)cur * 100, max_freq);
+}
+
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 				      struct apple_clpc_cluster *cl)
 {
@@ -1359,8 +1388,11 @@ static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 	policy = apple_clpc_cluster_policy_get(cl);
 	if (policy) {
 		down_read(&policy->rwsem);
-		if (!policy_is_inactive(policy) && policy->cpuinfo.max_freq)
-			level = READ_ONCE(policy->cur) * 100 / policy->cpuinfo.max_freq;
+		if (!policy_is_inactive(policy))
+			level = apple_clpc_cluster_level(READ_ONCE(policy->cur),
+							 policy->cpuinfo.min_freq,
+							 policy->max,
+							 policy->cpuinfo.max_freq);
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
 	}
@@ -1586,6 +1618,13 @@ static bool apple_clpc_power_limited(const struct apple_clpc *clpc)
 	return clpc->low_power_khz && clpc->low_power_mw &&
 	       (clpc->smc_np || clpc->nr_energy_regs) &&
 	       READ_ONCE(clpc->low_power);
+}
+
+/* Without a power target the low-power GPU cap is static and needs no sampling. */
+static bool apple_clpc_gpu_open_loop(const struct apple_clpc *clpc)
+{
+	return clpc->gpu_power_cap && clpc->low_power_khz &&
+	       READ_ONCE(clpc->low_power) && !apple_clpc_power_limited(clpc);
 }
 
 /*
@@ -2514,6 +2553,8 @@ static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
 
 	if (lp_cap)
 		level = max(level, apple_clpc_gpu_cap_level_of(clpc, lp_cap));
+	if (apple_clpc_gpu_open_loop(clpc))
+		level = max(level, APPLE_CLPC_GPU_CAP_OPEN_LOOP_LEVEL);
 	if (ad_cap)
 		level = max(level,
 			    apple_clpc_adapter_gpu_level_of(clpc->adapter_target_mw, ad_cap));
@@ -2526,7 +2567,8 @@ static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
  * The GPU's share of a new reading's @step (see apple_clpc_gpu_power_cap()):
  * without apple,low-power-gpu-cap or outside the power-limited low-power
  * profile there is no cap; otherwise the cap starts at the target, and a step
- * down goes to the GPU while it is active and above its lowest cap. Returns the step left for the CPU clusters.
+ * down goes to the GPU while it is active and above its lowest cap. Returns the
+ * step left for the CPU clusters.
  */
 static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 {
@@ -3699,11 +3741,16 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 				   clpc->clusters[i].max_khz);
 		seq_puts(s, "\n");
 		if (clpc->smc_np && clpc->low_power_khz && clpc->power_key)
-			seq_printf(s, "power key %c%c%c%c target %u mW gpu cap %u mW\n",
+			seq_printf(s, "power key %c%c%c%c target %u mW gpu cap %u mW level %u\n",
 				   (char)(clpc->power_key >> 24), (char)(clpc->power_key >> 16),
 				   (char)(clpc->power_key >> 8), (char)clpc->power_key,
 				   clpc->low_power_mw,
-				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_mw) : 0);
+				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_mw) : 0,
+				   clpc->gpu ? READ_ONCE(clpc->gpu->cap_level) : 0);
+		else if (clpc->gpu && clpc->gpu_power_cap && clpc->low_power_khz)
+			seq_printf(s, "gpu cap %u mW level %u\n",
+				   READ_ONCE(clpc->gpu->cap_mw),
+				   READ_ONCE(clpc->gpu->cap_level));
 		if (clpc->smc_np && clpc->sustained_mw && clpc->nr_sustained_keys) {
 			seq_puts(s, "sustained keys");
 			for (i = 0; i < clpc->nr_sustained_keys; i++) {
@@ -5025,9 +5072,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 };
 
 /*
- * T6040: DCS states 0-5 on rail 0, fabric states 0-2 on rail 1. No cluster
- * runs below a quarter of its maximum (P 1260 of 4512 MHz, E 1020 of
- * 2592 MHz), so the first column only completes the table. A busy cluster
+ * T6040: DCS states 0-5 on rail 0, fabric states 0-2 on rail 1. Both clusters'
+ * minimum OPPs sit above a quarter of their maximum (P 1260 of 4512 MHz, E
+ * 1020 of 2592 MHz), so apple_clpc_cluster_level() maps minimum-clock work to
+ * the first column (DCS 1 / fabric 0) unless capped to min_freq. A busy cluster
  * in the upper half asks for the top states. With the floor held at DCS 5
  * and fabric 2 the CPUs read 237-242 GB/s at 135 ns DRAM latency, against
  * 41 GB/s and 314 ns at 0 and 0. The second column is provisional until the
