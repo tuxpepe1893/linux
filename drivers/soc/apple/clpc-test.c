@@ -1273,6 +1273,120 @@ static void apple_clpc_floor_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_floor(clpc, state), 0xf00u);
 }
 
+static void apple_clpc_quartile_sustain_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_hw hw_sustain1 = apple_clpc_hw_t6041;
+	struct apple_clpc_cluster p_cl = { .capacity_dmips = 1024 };
+	struct apple_clpc_cluster e_cl = { .capacity_dmips = 668 };
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	clpc->hw = &apple_clpc_hw_t6041;
+	clpc->max_capacity_dmips = 1024;
+
+	/* q = 1 (25-49%, upper boundary 49) requires 3 consecutive busy samples. */
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 49);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 49);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 2u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 49);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 3u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 1u);
+
+	/* Idle sample resets the streak. */
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 49);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
+
+	/* q = 2 (50-74%) rejects a single-sample spike and resets on idle. */
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 50);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 50);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
+
+	/* Repeated isolated q = 2 spikes (even at 74%) never lift the floor. */
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 74);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 74);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 0u);
+
+	/* Two consecutive busy samples in q = 2 lift to DCS 4 / SOC 2. */
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 50);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 74);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 2u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
+
+	/* Idle resets before verifying instant q = 3 lift. */
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 74);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 0u);
+
+	/* q = 3 (>= 75%) still lifts immediately on the first busy sample. */
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 75);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 3u);
+
+	/* Ramping from q = 1 to q = 2 lifts on the second consecutive busy sample. */
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 75);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 2u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
+
+	/* Low-power profile keeps the full 3-sample sustain in q = 2 and q = 3. */
+	WRITE_ONCE(clpc->low_power, true);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 60);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 2u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 3u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
+	WRITE_ONCE(clpc->low_power, false);
+
+	/* True E-cluster keeps the full 3-sample sustain in q = 2. */
+	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 60);
+	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, e_cl.streak, 2u);
+	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, e_cl.streak, 3u);
+	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 1u);
+
+	/* A SoC with hw->sustain < 2 is never raised above hw->sustain. */
+	hw_sustain1.sustain = 1;
+	clpc->hw = &hw_sustain1;
+	p_cl.streak = 0;
+	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
+}
+
 static void apple_clpc_profile_step_busy_test(struct kunit *test)
 {
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
@@ -1400,12 +1514,12 @@ static void apple_clpc_gpu_busy_clear_test(struct kunit *test)
 static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
 {
 	static const u32 ladder[APPLE_CLPC_RAILS * APPLE_CLPC_LEVELS] = {
-		1, 2, 4, 6,
-		0, 0, 0, 3,
+		1, 4, 4, 6,
+		0, 2, 2, 3,
 	};
 	static const u32 too_high[APPLE_CLPC_RAILS * APPLE_CLPC_LEVELS] = {
-		1, 2, 4, 6,
-		0, 0, 0, 4,
+		1, 4, 4, 6,
+		0, 2, 2, 4,
 	};
 	static const u32 permille[3] = { 160, 500, 800 };
 	struct apple_clpc_hw hw = {};
@@ -1436,12 +1550,29 @@ static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
 						    ARRAY_SIZE(ladder),
 						    permille,
 						    ARRAY_SIZE(permille)));
-	/* Saturated GPU work (>= 800 permille) lifts fabric to 3; lighter work stays at 0. */
+	/*
+	 * Verify all four busy bands in ascending order so the down-step hold
+	 * does not interfere: < 160 permille stays at DCS 1 / fabric 0,
+	 * 160-799 permille uses DCS 4 / fabric 2, and >= 800 lifts to DCS 6 /
+	 * fabric 3.
+	 */
+	memset(demand, 0, sizeof(demand));
+	apple_clpc_gpu_set_busy(gpu, 100);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 0u);
+
+	memset(demand, 0, sizeof(demand));
+	apple_clpc_gpu_set_busy(gpu, 200);
+	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 2u);
+
 	memset(demand, 0, sizeof(demand));
 	apple_clpc_gpu_set_busy(gpu, 600);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 4u);
-	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 0u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 2u);
 
 	memset(demand, 0, sizeof(demand));
 	apple_clpc_gpu_set_busy(gpu, 850);
@@ -3273,6 +3404,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_steps_first_test),
 	KUNIT_CASE(apple_clpc_vote_test),
 	KUNIT_CASE(apple_clpc_floor_test),
+	KUNIT_CASE(apple_clpc_quartile_sustain_test),
 	KUNIT_CASE(apple_clpc_profile_step_busy_test),
 	KUNIT_CASE(apple_clpc_gpu_busy_clear_test),
 	KUNIT_CASE(apple_clpc_t6050_gpu_fabric_test),

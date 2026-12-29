@@ -2549,12 +2549,15 @@ static void scan_worker(struct work_struct *work)
 	mutex_lock(&wifi->lock);
 	channels_start = wifi->channels_seen;
 	beacons_start = wifi->beacons_seen;
-	if (scan_transport_stopped(wifi))
+	if (scan_transport_stopped(wifi)) {
 		ret = -EIO;
-	else if (READ_ONCE(wifi->scan_abort))
+	} else if (READ_ONCE(wifi->scan_abort)) {
 		ret = -ECANCELED;
-	else
+	} else {
+		centauri_awdl_scan_begin(wifi->awdl);
 		ret = run_scan(wifi, wifi->scan_request);
+		centauri_awdl_scan_end(wifi->awdl);
+	}
 	alpha_halted = !READ_ONCE(wifi->stopping) && !wifi->transport_paused &&
 		       readl(wifi->a.bar + 8) != 2;
 	info.aborted = !!ret || READ_ONCE(wifi->scan_abort) ||
@@ -3287,6 +3290,10 @@ static void connect_worker(struct work_struct *work)
 	}
 	host_setup_commands(wifi);
 	drain(wifi);
+	/* 5 GHz joins do not need it, and 6 GHz reuses the channel numbers. */
+	if (wifi->connect_channel->band == NL80211_BAND_2GHZ)
+		centauri_awdl_follow_station(wifi->awdl,
+					     wifi->connect_channel->hw_value);
 	wifi->connect_event = false;
 	wifi->disconnect_event = false;
 	slot = wifi->command_head;
@@ -3413,8 +3420,11 @@ static void connect_worker(struct work_struct *work)
 		/* A restore the firmware refused while the link was down. */
 		if (wifi->ps_suppressed)
 			mod_delayed_work(system_percpu_wq, &wifi->ps_work, 0);
-		centauri_awdl_station_joined(wifi->awdl);
 	}
+	/* After a failed join there is no station channel to stay on. */
+	if (!READ_ONCE(wifi->stopping))
+		centauri_awdl_follow_station(wifi->awdl,
+					     centauri_wifi_station_channel(wifi));
 	mutex_unlock(&wifi->lock);
 }
 
@@ -3926,6 +3936,7 @@ static void wifi_regulatory(struct wiphy *wiphy, struct regulatory_request *requ
 					&wifi->hw_channels_blob);
 	}
 	channels_apply(wifi);
+	centauri_awdl_channels_changed(wifi->awdl);
 	mutex_unlock(&wifi->lock);
 }
 
@@ -6068,6 +6079,26 @@ int centauri_wifi_resume(struct centauri *c)
 	return ret;
 }
 
+void centauri_wifi_wake_failed(struct centauri *c, const char *why)
+{
+	struct centauri_wifi *wifi = c->wifi;
+	bool request_recovery;
+
+	if (!wifi)
+		return;
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
+	mutex_lock(&wifi->lock);
+	wifi->wowlan_armed = false;
+	wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
+	wifi->wowlan_sleep = false;
+	wifi->wowlan_sleep_trigger = CEN_WOWLAN_NONE;
+	WRITE_ONCE(wifi->pm_failed, true);
+	request_recovery = !READ_ONCE(wifi->stopping);
+	mutex_unlock(&wifi->lock);
+	if (request_recovery)
+		centauri_recovery_request(c, why);
+}
+
 struct mutex *centauri_wifi_lock_ptr(struct centauri_wifi *wifi)
 {
 	return &wifi->lock;
@@ -6199,7 +6230,10 @@ void centauri_wifi_get_country(const struct centauri_wifi *wifi, u8 out[3])
 	out[2] = 0;
 }
 
-/* The station's channel number while it is connected, else 0. */
+/*
+ * The station's channel number while it is connected, else 0. Also 0 on 6 GHz,
+ * where the numbers mean other channels than on 2.4 and 5 GHz.
+ */
 unsigned int centauri_wifi_station_channel(const struct centauri_wifi *wifi)
 {
 	const struct ieee80211_channel *chan;
@@ -6207,7 +6241,32 @@ unsigned int centauri_wifi_station_channel(const struct centauri_wifi *wifi)
 	if (!wifi || !READ_ONCE(wifi->connected))
 		return 0;
 	chan = READ_ONCE(wifi->connect_channel);
-	return chan ? ieee80211_frequency_to_channel(chan->center_freq) : 0;
+	if (!chan || chan->band == NL80211_BAND_6GHZ)
+		return 0;
+	return ieee80211_frequency_to_channel(chan->center_freq);
+}
+
+/*
+ * True when the firmware's list for this country leaves out 2.4 or 5 GHz
+ * channel @number, or allows it for listening or with radar detection only.
+ * AWDL sends on every channel of its sequence.
+ */
+bool centauri_wifi_channel_closed(const struct centauri_wifi *wifi,
+				  unsigned int number)
+{
+	unsigned int i;
+
+	if (!wifi)
+		return false;
+	for (i = 0; i < CEN_CHANNELS; i++) {
+		const struct ieee80211_channel *chan = &wifi->channels[i];
+
+		if (chan->band != NL80211_BAND_6GHZ && chan->hw_value == number)
+			return READ_ONCE(chan->flags) &
+			       (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR |
+				IEEE80211_CHAN_RADAR);
+	}
+	return true;
 }
 
 u16 centauri_wifi_index_read(struct centauri_wifi *wifi, unsigned int array,

@@ -2,8 +2,9 @@
 /*
  * Opt-in physical test for SME systems with a 64-byte streaming vector.
  * Run as an ordinary user. Count this thread only, in userspace only.
- * C code runs outside streaming mode. The assembly uses caller-saved
- * registers and leaves streaming mode before returning.
+ * C code runs outside streaming mode. The assembly saves and restores
+ * callee-saved d8-d15 across smstart/smstop, uses caller-saved registers,
+ * and leaves streaming mode before returning.
  *
  * clang -O2 -Wall -Wextra -o ./sme-pmu-smoke tools/asahi/sme-pmu-smoke.c
  * ./sme-pmu-smoke
@@ -24,12 +25,17 @@
 
 extern unsigned long outer(const float *, const float *, float *);
 __asm__(".arch armv9-a+sme\n"
-	".text\n"
+	".pushsection .text,\"ax\",@progbits\n"
+	".p2align 2\n"
 	".type outer, %function\n"
 	"outer:\n"
 	"rdsvl x3, #1\n"
 	"cmp x3, #64\n"
 	"b.ne 2f\n"
+	"stp d8, d9, [sp, #-64]!\n"
+	"stp d10, d11, [sp, #16]\n"
+	"stp d12, d13, [sp, #32]\n"
+	"stp d14, d15, [sp, #48]\n"
 	"smstart\n"
 	"ptrue p0.s\n"
 	"ld1w z0.s, p0/z, [x0]\n"
@@ -43,9 +49,14 @@ __asm__(".arch armv9-a+sme\n"
 	"cmp w12, #16\n"
 	"b.ne 1b\n"
 	"smstop\n"
+	"ldp d14, d15, [sp, #48]\n"
+	"ldp d12, d13, [sp, #32]\n"
+	"ldp d10, d11, [sp, #16]\n"
+	"ldp d8, d9, [sp], #64\n"
 	"2: mov x0, x3\n"
 	"ret\n"
-	".size outer, .-outer\n");
+	".size outer, .-outer\n"
+	".popsection\n");
 
 static int measure(unsigned event)
 {
