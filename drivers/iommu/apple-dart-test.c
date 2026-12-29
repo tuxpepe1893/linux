@@ -2899,7 +2899,7 @@ static void apple_dart_test_flush_writer_exits(struct kunit *test)
 		w.flushes = 0;
 
 		KUNIT_EXPECT_EQ(test, apple_dart_domain_flush_tlb_range(domain, false, 0, 0,
-									&retire), errs[first]);
+									&retire, false), errs[first]);
 		KUNIT_EXPECT_EQ(test, retire.err, errs[first]);
 		KUNIT_EXPECT_PTR_EQ(test, retire.stuck, stuck);
 		KUNIT_EXPECT_EQ(test, w.flushes, 1U);
@@ -2919,7 +2919,8 @@ static void apple_dart_test_flush_writer_exits(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(darts[APPLE_DART_TEST_PM_FAIL]->dev), 0);
 	retire = (struct apple_dart_retire){};
 	w = (struct apple_dart_test_writers){};
-	KUNIT_EXPECT_EQ(test, apple_dart_domain_flush_tlb_range(domain, false, 0, 0, &retire), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_domain_flush_tlb_range(domain, false, 0, 0,
+								&retire, false), 0);
 	KUNIT_EXPECT_EQ(test, retire.err, 0);
 	KUNIT_EXPECT_PTR_EQ(test, retire.stuck, NULL);
 	KUNIT_EXPECT_EQ(test, w.flushes, 2U);
