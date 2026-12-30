@@ -675,7 +675,7 @@ static void t6041_from_dt(void) {
 }
 static struct apple_clpc_hw t8132_dt_hw;
 static void t8132_from_dt(void) {
- static const u8 cpu[2][4] = {{1, 2, 4, 5}, {0, 0, 1, 3}}, gpu[2][4] = {{1, 2, 4, 5}, {0, 0, 0, 3}};
+ static const u8 cpu[2][4] = {{1, 2, 4, 5}, {0, 0, 1, 3}}, gpu[2][4] = {{0, 2, 4, 5}, {0, 0, 0, 3}};
  int prev = dt_warned;
 
  dt_warned = 0;
@@ -698,7 +698,7 @@ static void check_t8132_busy(void) {
  assert(published == 0x35 && c.last_reason == 2 && gpu.level == 3);
  gpu.active = false; jiffies = 8100; apple_clpc_sample(&c); assert(published == 0);
  gpu.active = true; gpu.busy_valid = true; gpu.busy = 159; jiffies = 8500;
- apple_clpc_sample(&c); assert(published == 0x01 && gpu.level == 0);
+ apple_clpc_sample(&c); assert(published == 0x00 && gpu.level == 0);
  gpu.busy = 160; jiffies = 8504; apple_clpc_sample(&c); assert(published == 0x02 && gpu.level == 1);
  gpu.busy = 499; jiffies = 8508; apple_clpc_sample(&c); assert(published == 0x02 && gpu.level == 1);
  gpu.busy = 500; jiffies = 8512; apple_clpc_sample(&c); assert(published == 0x04 && gpu.level == 2);
@@ -708,8 +708,8 @@ static void check_t8132_busy(void) {
  for (jiffies = 8524; jiffies < 8920; jiffies += 4) {
   apple_clpc_sample(&c); assert(published == 0x35 && gpu.level == 3);
  }
- jiffies = 8920; apple_clpc_sample(&c); assert(published == 0x31 && gpu.level == 0);
- jiffies = 8952; apple_clpc_sample(&c); assert(published == 0x01 && c.last_reason == 2);
+ jiffies = 8920; apple_clpc_sample(&c); assert(published == 0x35 && gpu.level == 0);
+ jiffies = 8952; apple_clpc_sample(&c); assert(published == 0x00 && c.last_reason == 2);
  gpu.active = false; jiffies = 9000; apple_clpc_sample(&c); assert(published == 0 && queued_idle);
 }
 
@@ -1533,6 +1533,21 @@ static void check_gpu_noop_wake(void) {
  wake_mod_calls = 0;
  apple_clpc_gpu_clear_busy(&gpu);
  assert(wake_mod_calls == 0);
+ // T8132 also maps level 0 to (0, 0), so paced light desktop frames skip cold wakes.
+ {
+  struct apple_clpc_gpu t8132_gpu={0};
+  struct apple_clpc_ane t8132_ane={0};
+  struct apple_clpc t8132_c={.hw=&t8132_dt_hw,.has_pmc=true,.agent=1,.mask=3,.gpu=&t8132_gpu,.ane=&t8132_ane};
+  apple_clpc_gpu_wake_init(&t8132_c);
+  assert(t8132_gpu.wake_zero_l0 && t8132_gpu.wake_busy_mid == t8132_dt_hw.gpu_busy_mid);
+  apple_clpc_gpu_set_busy(&t8132_gpu, 20);
+  t8132_gpu.level = 0;
+  wake_mod_calls = 0;
+  apple_clpc_gpu_set_active(&t8132_gpu, true);
+  assert(wake_mod_calls == 0);
+  apple_clpc_gpu_set_busy(&t8132_gpu, t8132_dt_hw.gpu_busy_mid);
+  assert(wake_mod_calls == 1);
+ }
 }
 
 // Fleet-wide min_freq -> q=0 mapping across all apple-clpc SoCs without any
