@@ -118,7 +118,7 @@ static void apple_pmp_test_shared_power_arbitration(struct kunit *test)
 	state.level[0] = state.level[1] = state.level[2] = 0;
 	apple_pmp_power_sample(&state, 2500000000ULL, rails, 85000, 0);
 	KUNIT_EXPECT_EQ(test, state.total_mw, 14500);
-	/* GPU is the largest measured consumer even with its existing 4x weight. */
+	/* GPU is the largest measured consumer even with its 2x weight. */
 	KUNIT_EXPECT_EQ(test, state.level[0], 0U);
 	KUNIT_EXPECT_EQ(test, state.level[1], 0U);
 	KUNIT_EXPECT_EQ(test, state.level[2], 1U);
@@ -1338,6 +1338,98 @@ static void apple_pmp_test_smc_thermal_pressure_policy(struct kunit *test)
 	KUNIT_EXPECT_LT(test, state.level[0] + state.level[1] + state.level[2], 24U);
 }
 
+static void apple_pmp_test_post_burst_anti_windup(struct kunit *test)
+{
+	struct apple_pmp_power_policy state;
+	const u32 burst[3] = { 6200, 1400, 6800 };
+	const u32 settled[3] = { 3500, 800, 4200 };
+	u64 now = 0;
+	unsigned int i;
+
+	apple_pmp_power_init(&state);
+	apple_pmp_power_set_active(&state, 7);
+	for (i = 0; i < 3; i++)
+		apple_pmp_power_sample(&state, now += 500000000ULL, burst, 94000, 0);
+	memset(state.level, 0, sizeof(state.level));
+	state.credit_mj = 0;
+	state.filtered_mc = 94000;
+	state.tune_ns = now;
+
+	/*
+	 * While burst power (14.4 W) is still well above the 8 W sustained
+	 * budget, die feedback must not wind sustainable_mw down prematurely.
+	 */
+	for (i = 0; i < 8; i++)
+		apple_pmp_power_sample(&state, now += 500000000ULL, burst, 94000, 0);
+	KUNIT_EXPECT_EQ(test, state.sustainable_mw, APPLE_PMP_SUSTAINABLE_DEFAULT_MW);
+	/* Fast 500 ms step-down runs on large overshoot (> allowed + 2 W). */
+	KUNIT_EXPECT_GE(test, state.level[0] + state.level[1] + state.level[2], 6U);
+
+	/*
+	 * Once measured power converges near the 8 W budget (8.5 W <= 8 + 1.5 W)
+	 * and die remains hot, steady-state feedback lowers sustainable_mw.
+	 */
+	for (i = 0; i < 6; i++)
+		apple_pmp_power_sample(&state, now += 500000000ULL, settled, 94000, 0);
+	KUNIT_EXPECT_LT(test, state.sustainable_mw, APPLE_PMP_SUSTAINABLE_DEFAULT_MW);
+}
+
+static void apple_pmp_test_balanced_cpu_gpu_sharing(struct kunit *test)
+{
+	struct apple_pmp_power_policy state;
+	const u32 shared[3] = { 3500, 800, 8000 };
+	const u32 idle[3] = { 500, 300, 200 };
+	u64 now = 0;
+	unsigned int i;
+
+	apple_pmp_power_init(&state);
+	apple_pmp_power_set_active(&state, 7);
+	for (i = 0; i < 3; i++)
+		apple_pmp_power_sample(&state, now += 500000000ULL, idle, 85000, 0);
+	memset(state.level, 0, sizeof(state.level));
+	state.credit_mj = 0;
+	state.change_ns = now;
+
+	/*
+	 * With 2x GPU weight (8000/2 = 4000 > 3500/1), heavy GPU draw shares
+	 * throttling instead of starving P-cores down to minimum frequency.
+	 */
+	apple_pmp_power_sample(&state, now += 500000000ULL, shared, 85000, 0);
+	KUNIT_EXPECT_EQ(test, state.level[0], 0U);
+	KUNIT_EXPECT_EQ(test, state.level[2], 1U);
+
+	/* Releases still require the full 1000 ms interval. */
+	apple_pmp_power_sample(&state, now += 500000000ULL, idle, 85000, 0);
+	KUNIT_EXPECT_EQ(test, state.level[2], 1U);
+	apple_pmp_power_sample(&state, now += 500000000ULL, idle, 85000, 0);
+	KUNIT_EXPECT_EQ(test, state.level[2], 0U);
+}
+
+static void apple_pmp_test_cool_idle_budget_recovery(struct kunit *test)
+{
+	struct apple_pmp_power_policy state;
+	const u32 idle[3] = { 400, 300, 100 };
+	u64 now = 0;
+	unsigned int i;
+
+	apple_pmp_power_init(&state);
+	apple_pmp_power_set_active(&state, 7);
+	for (i = 0; i < 3; i++)
+		apple_pmp_power_sample(&state, now += 500000000ULL, idle, 55000, 0);
+	/* Simulate post-soak depressed budget with levels already released and credit refilling. */
+	memset(state.level, 0, sizeof(state.level));
+	state.sustainable_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+	state.credit_mj = 100000;
+	state.filtered_mc = 55000;
+	state.tune_ns = now;
+
+	for (i = 0; i < 180; i++)
+		apple_pmp_power_sample(&state, now += 500000000ULL, idle, 55000, 0);
+	/* Recovers cleanly to the 8 W baseline and never inflates above it while idle. */
+	KUNIT_EXPECT_EQ(test, state.sustainable_mw, APPLE_PMP_SUSTAINABLE_DEFAULT_MW);
+	KUNIT_EXPECT_EQ(test, state.credit_mj, APPLE_PMP_BURST_MJ);
+}
+
 static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_fault_recovery),
 	KUNIT_CASE(apple_pmp_test_poll_cadence),
@@ -1366,6 +1458,9 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_power_resume),
 	KUNIT_CASE(apple_pmp_test_fanless_cooling_limits),
 	KUNIT_CASE(apple_pmp_test_smc_thermal_pressure_policy),
+	KUNIT_CASE(apple_pmp_test_post_burst_anti_windup),
+	KUNIT_CASE(apple_pmp_test_balanced_cpu_gpu_sharing),
+	KUNIT_CASE(apple_pmp_test_cool_idle_budget_recovery),
 	{},
 };
 

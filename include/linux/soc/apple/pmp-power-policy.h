@@ -13,6 +13,22 @@
 #define APPLE_PMP_BURST_MW 20000
 #define APPLE_PMP_POWER_STALE_NS 3000000000ULL
 #define APPLE_PMP_SUSTAINABLE_MIN_MW 4000
+#define APPLE_PMP_SUSTAINABLE_DEFAULT_MW 8000
+#define APPLE_PMP_SUSTAINABLE_MAX_MW 16000
+/*
+ * Gate die-driven sustainable_mw cuts until measured rail draw converges near
+ * the active sustained budget, preventing post-burst integrator windup while
+ * step-wise throttling is still bringing 14-20 W bursts down to PL1.
+ */
+#define APPLE_PMP_CONVERGE_MARGIN_MW 1500
+/*
+ * Step down every 500 ms poll (450 ms guard for timer jitter) when measured
+ * rail power exceeds the active budget by more than this margin; moderate
+ * corrections and all releases stay at 1000 ms.
+ */
+#define APPLE_PMP_FAST_STEP_EXCESS_MW 2000
+#define APPLE_PMP_STEP_NS 1000000000ULL
+#define APPLE_PMP_FAST_STEP_NS 450000000ULL
 /*
  * Hold all active CPU/GPU domains at full power cut for 30 s after the last
  * SMC thermal-pressure sleep demand so chassis/skin heat can fall before
@@ -56,7 +72,8 @@ static inline bool apple_pmp_power_decode(unsigned int bits, unsigned int *mw)
 static inline void apple_pmp_power_init(struct apple_pmp_power_policy *s)
 {
 	*s = (struct apple_pmp_power_policy) {
-		.sustainable_mw = 8000, .allowed_mw = 8000,
+		.sustainable_mw = APPLE_PMP_SUSTAINABLE_DEFAULT_MW,
+		.allowed_mw = APPLE_PMP_SUSTAINABLE_DEFAULT_MW,
 		.level = {8, 8, 8}, .fault = true,
 		.active = 7,
 	};
@@ -248,11 +265,12 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 {
 	unsigned long long dt = s->last_ns ? now - s->last_ns : 0;
 	unsigned long long ms = dt / 1000000ULL;
-	/* Prefer graphics throughput when all domains contend. These are policy
-	 * weights, not watt estimates/reservations: idle GPU capacity remains
-	 * available to CPUs. Equal P/E weights, 4x GPU weight, round-robin ties.
+	/* Prefer graphics responsiveness when all domains contend, without
+	 * starving P-cores under heavy CPU+GPU load. These are policy weights,
+	 * not watt estimates/reservations: idle GPU capacity remains available
+	 * to CPUs. Equal P/E weights, 2x GPU weight, round-robin ties.
 	 */
-	static const unsigned int weight[3] = {1, 1, 4};
+	static const unsigned int weight[3] = {1, 1, 2};
 	unsigned int i, chosen = 3;
 	bool gap = apple_pmp_power_since(s, now) > 2000000000ULL;
 
@@ -309,22 +327,31 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 		s->credit_mj = 0;
 	if (s->credit_mj > APPLE_PMP_BURST_MJ)
 		s->credit_mj = APPLE_PMP_BURST_MJ;
-	/* Do not infer sustainable watts from a permitted short hot burst.
-	 * Once its energy is spent, regulate toward 85 C with a 3 C deadband.
+	/* Do not infer sustainable watts from a permitted short hot burst or
+	 * while step-wise throttling is still bringing burst power down to PL1.
+	 * Once burst energy is spent and rail draw converges near the current
+	 * sustained budget, regulate toward 85 C with a 3 C deadband. Cool idle
+	 * or light load recovers a depressed budget back toward the baseline.
 	 */
-	if (now - s->tune_ns >= 2000000000ULL) {
+	if (now >= s->tune_ns && now - s->tune_ns >= 2000000000ULL) {
 		s->tune_ns = now;
-		if (!s->credit_mj) {
-			if (s->filtered_mc > 88000)
-				s->sustainable_mw -= (s->filtered_mc - 85000) / 20;
-			else if (s->filtered_mc < 82000 &&
-				 (s->level[0] || s->level[1] || s->level[2]))
-				s->sustainable_mw += 125;
-			if (s->sustainable_mw < 4000)
-				s->sustainable_mw = 4000;
-			if (s->sustainable_mw > 16000)
-				s->sustainable_mw = 16000;
+		if (!s->credit_mj && s->filtered_mc > 88000 &&
+		    s->total_mw <= s->sustainable_mw +
+		    APPLE_PMP_CONVERGE_MARGIN_MW) {
+			s->sustainable_mw -= (s->filtered_mc - 85000) / 20;
+		} else if (s->filtered_mc < 75000 &&
+			   s->sustainable_mw < APPLE_PMP_SUSTAINABLE_DEFAULT_MW) {
+			s->sustainable_mw += 250;
+			if (s->sustainable_mw > APPLE_PMP_SUSTAINABLE_DEFAULT_MW)
+				s->sustainable_mw = APPLE_PMP_SUSTAINABLE_DEFAULT_MW;
+		} else if (!s->credit_mj && s->filtered_mc < 82000 &&
+			   (s->level[0] || s->level[1] || s->level[2])) {
+			s->sustainable_mw += 125;
 		}
+		if (s->sustainable_mw < APPLE_PMP_SUSTAINABLE_MIN_MW)
+			s->sustainable_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+		if (s->sustainable_mw > APPLE_PMP_SUSTAINABLE_MAX_MW)
+			s->sustainable_mw = APPLE_PMP_SUSTAINABLE_MAX_MW;
 	}
 	/* Spend at most the remaining energy in the next one-second window.
 	 * This tapers the final burst instead of overspending a tiny last credit.
@@ -332,9 +359,13 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 	s->allowed_mw = s->sustainable_mw +
 		(s->credit_mj < APPLE_PMP_BURST_MW - s->sustainable_mw ?
 		 s->credit_mj : APPLE_PMP_BURST_MW - s->sustainable_mw);
-	if (now - s->change_ns < 1000000000ULL)
-		return;
 	if (s->total_mw > s->allowed_mw + 500) {
+		unsigned long long step_ns = s->total_mw > s->allowed_mw +
+			APPLE_PMP_FAST_STEP_EXCESS_MW ?
+			APPLE_PMP_FAST_STEP_NS : APPLE_PMP_STEP_NS;
+
+		if (now < s->change_ns || now - s->change_ns < step_ns)
+			return;
 		/* Restrict the largest weight-normalized measured consumer that can yield.
 		 * An idle CPU does not reserve watts that the GPU could use (or vice versa).
 		 */
@@ -346,6 +377,8 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 			s->level[chosen]++;
 		s->change_ns = now;
 	} else if (s->total_mw < s->allowed_mw - 1000) {
+		if (now < s->change_ns || now - s->change_ns < APPLE_PMP_STEP_NS)
+			return;
 		/* Release the largest weighted restriction, round-robin on ties.
 		 * This restores graphics headroom before spending it on CPU stress.
 		 * Fault recovery still restores only one step per elapsed interval.
