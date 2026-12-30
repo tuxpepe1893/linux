@@ -7,8 +7,11 @@
  */
 
 #include <linux/memcontrol.h>
+#include <linux/mmzone.h>
+#include <linux/nodemask.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/vmstat.h>
 
 #include "memcg_scope.h"
 
@@ -45,4 +48,18 @@ struct mem_cgroup *asahi_memcg_enter(struct mem_cgroup *memcg)
 void asahi_memcg_leave(struct mem_cgroup *old)
 {
 	set_active_memcg(old);
+}
+
+/*
+ * Accounts resident GPU object pages in /proc/meminfo's GPUActive counter
+ * (matching TTM's NR_GPU_ACTIVE accounting without affecting si_mem_available).
+ * Uses first_online_node so cross-CPU allocate/free pairs stay balanced on UMA
+ * systems without touching preemptible smp_processor_id().
+ */
+void asahi_gpu_memstat_add(long pages)
+{
+	if (!pages)
+		return;
+
+	mod_node_page_state(NODE_DATA(first_online_node), NR_GPU_ACTIVE, pages);
 }
