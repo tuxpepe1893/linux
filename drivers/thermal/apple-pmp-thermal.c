@@ -33,6 +33,7 @@
 #include <linux/soc/apple/pmp-power-policy.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
@@ -72,6 +73,8 @@ static struct {
 	struct device *power_hwmon;
 	unsigned int rail_mw[3];
 	u64 validated_smc_gen;
+	smc_key pressure_key;
+	bool pressure_valid;
 	int power_error;
 	u64 gpu_epoch;
 	bool gpu_published;
@@ -122,12 +125,12 @@ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
 
 	guard(mutex)(&pmp_thermal.lock);
 	return scnprintf(buffer, PAGE_SIZE,
-		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_pressure=%u\n",
+		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_pressure=%u mtpl=%d\n",
 		p->last_ns, pmp_thermal.rail_mw[0], pmp_thermal.rail_mw[1],
 		pmp_thermal.rail_mw[2], p->total_mw, p->sustainable_mw,
 		p->allowed_mw, p->credit_mj, p->filtered_mc,
 		p->level[0], p->level[1], p->level[2], p->fault, pmp_thermal.power_error,
-		!p->unbudgeted, p->smc_pressure_events);
+		!p->unbudgeted, p->smc_pressure_events, p->thermal_pressure);
 }
 static const struct kernel_param_ops apple_pmp_power_status_ops = {
 	.get = apple_pmp_power_status,
@@ -138,7 +141,7 @@ static const smc_key apple_pmp_power_keys[] = {
 	SMC_KEY(PP0b), SMC_KEY(PPbb), SMC_KEY(PP1b),
 };
 
-static int apple_pmp_power_read_rails(unsigned int mw[3])
+static int apple_pmp_power_read_rails(unsigned int mw[3], int *pressure)
 {
 	struct device_node *np;
 	struct platform_device *pdev;
@@ -147,6 +150,7 @@ static int apple_pmp_power_read_rails(unsigned int mw[3])
 	unsigned int i;
 	int ret = -EPROBE_DEFER;
 
+	*pressure = APPLE_PMP_PRESSURE_NONE;
 	np = of_find_compatible_node(NULL, NULL, "apple,t8132-smc");
 	if (!np)
 		return -ENODEV;
@@ -165,10 +169,12 @@ static int apple_pmp_power_read_rails(unsigned int mw[3])
 	smc = dev_get_drvdata(dev);
 	if (!dev->driver || !smc) {
 		pmp_thermal.validated_smc_gen = 0;
+		pmp_thermal.pressure_valid = false;
 		goto out;
 	}
 	if (!smc->bind_gen || smc->bind_gen != pmp_thermal.validated_smc_gen) {
 		pmp_thermal.validated_smc_gen = 0;
+		pmp_thermal.pressure_valid = false;
 		for (i = 0; i < ARRAY_SIZE(apple_pmp_power_keys); i++) {
 			struct apple_smc_key_info info;
 
@@ -184,6 +190,17 @@ static int apple_pmp_power_read_rails(unsigned int mw[3])
 				goto out;
 			}
 		}
+		if (pmp_thermal.pressure_key) {
+			struct apple_smc_key_info info;
+
+			if (!apple_smc_get_key_info(smc,
+						    pmp_thermal.pressure_key,
+						    &info) &&
+			    info.size == sizeof(s32) &&
+			    info.type_code == __SMC_KEY('s', 'i', '3', '2') &&
+			    (info.flags & APPLE_SMC_READABLE))
+				pmp_thermal.pressure_valid = true;
+		}
 		pmp_thermal.validated_smc_gen = smc->bind_gen;
 	}
 	for (i = 0; i < ARRAY_SIZE(apple_pmp_power_keys); i++) {
@@ -194,13 +211,29 @@ static int apple_pmp_power_read_rails(unsigned int mw[3])
 				       sizeof(bits));
 		if (bytes != sizeof(bits)) {
 			pmp_thermal.validated_smc_gen = 0;
+			pmp_thermal.pressure_valid = false;
 			ret = bytes < 0 ? bytes : -EIO;
 			goto out;
 		}
 		if (!apple_pmp_power_decode(le32_to_cpu(bits), &mw[i])) {
 			pmp_thermal.validated_smc_gen = 0;
+			pmp_thermal.pressure_valid = false;
 			ret = -ERANGE;
 			goto out;
+		}
+	}
+	/* Optional chassis thermal pressure level (mTPL); read failures are non-fatal. */
+	if (pmp_thermal.pressure_valid) {
+		__le32 raw_pressure;
+		int bytes;
+
+		bytes = apple_smc_read(smc, pmp_thermal.pressure_key,
+				       &raw_pressure, sizeof(raw_pressure));
+		if (bytes == sizeof(raw_pressure)) {
+			s32 val = (s32)le32_to_cpu(raw_pressure);
+
+			if (val >= 0)
+				*pressure = val;
 		}
 	}
 	ret = 0;
@@ -208,113 +241,6 @@ out:
 	device_unlock(dev);
 	put_device(dev);
 	return ret;
-}
-
-/* SMC transactions never run in the 5 ms raw-protection worker or while its
- * mutex is held. A stalled SMC read expires both CPU/GPU budgets independently.
- */
-static void apple_pmp_power_work(struct work_struct *work)
-{
-	struct apple_pmp_power_policy *p = &pmp_thermal.power;
-	unsigned int mw[3] = {}, active = BIT(0) | BIT(1);
-	/* Tag the read before sleeping in SMC. A replacement consumer must wait
-	 * for a read started in its own epoch, even if detach/attach was brief.
-	 */
-	u64 epoch = apple_pmp_gpu_epoch(pmp_thermal.sensors);
-	bool dark = false, zero = false, held = false, start = false;
-	u64 now;
-	int ret;
-
-	ret = apple_pmp_power_read_rails(mw);
-	/* The running reader cannot read zero on both CPU rails. A firmware
-	 * reset/all-zero image must not refill the energy bucket; an idle
-	 * system may still draw well under 0.1 W on all three rails.
-	 */
-	if (!ret && !mw[0] && !mw[1]) {
-		pmp_thermal.validated_smc_gen = 0;
-		zero = true;
-		ret = -ENODATA;
-	}
-	/* Clock under the lock: a raw sample published while the SMC reads ran
-	 * must not make the unsigned age below wrap into a false -EAGAIN.
-	 */
-	mutex_lock(&pmp_thermal.lock);
-	now = ktime_get_ns();
-	/*
-	 * Every sensor dark (-ENODATA) is not a telemetry fault: the clusters are
-	 * powered down, the rails were read, and the thermal guard already holds
-	 * the floor for that sample. Skip this budget sample instead of resetting
-	 * every budget to full restriction, which then releases one step per
-	 * second and keeps a CPU that just woke up near its minimum for tens of
-	 * seconds. The GPU gets full protection for the dark sample instead.
-	 * A dark span longer than APPLE_PMP_POWER_STALE_NS still fails closed:
-	 * the guard and the GPU treat the budget as stale, and the first
-	 * sample after the span takes the policy's gap path.
-	 */
-	if (!ret && pmp_thermal.enabled && pmp_thermal.cached_error == -ENODATA &&
-	    now - pmp_thermal.cooling.last_ns <= 500000000ULL)
-		dark = true;
-	else if (!ret && (!pmp_thermal.enabled || pmp_thermal.cached_error ||
-			  now - pmp_thermal.cooling.last_ns > 500000000ULL))
-		ret = -EAGAIN;
-	pmp_thermal.power_error = ret;
-	if (!ret)
-		memcpy(pmp_thermal.rail_mw, mw, sizeof(mw));
-	if (pmp_thermal.gpu_epoch != epoch) {
-		pmp_thermal.gpu_epoch = epoch;
-		pmp_thermal.gpu_published = false;
-		p->level[2] = 8;
-	}
-	if (epoch)
-		active |= BIT(2);
-	apple_pmp_power_set_active(p, active);
-	if (dark) {
-		/*
-		 * Nothing else restricts the GPU's budget while the sensors are
-		 * dark: a zero publication selects full protection, and the next
-		 * real budget sample republishes its level at once. On fan-cooled
-		 * boards there is no temperature-driven energy budget, so keep
-		 * rail freshness and hwmon totals current while dark instead of
-		 * turning a >2 s dark span into a fault clamp on wake.
-		 */
-		if (p->unbudgeted)
-			apple_pmp_power_dark(p, now, mw);
-		pmp_thermal.gpu_published = false;
-		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch, 8, 0);
-	} else {
-		bool pub;
-
-		/*
-		 * With a fresh valid die sample the guard is live, so a zero CPU
-		 * rail image is a missing rail sample: apple_pmp_power_missing()
-		 * holds it on unbudgeted boards for at most the gap window.
-		 */
-		if (zero && pmp_thermal.enabled && !pmp_thermal.cached_error &&
-		    now - pmp_thermal.cooling.last_ns <= 500000000ULL) {
-			start = !p->zero_ns;
-			held = apple_pmp_power_missing(p, now);
-		} else {
-			apple_pmp_power_sample(p, now, mw, pmp_thermal.cached_mc, ret);
-		}
-		pub = (active & BIT(2)) && p->last_ns &&
-		      (!held || pmp_thermal.gpu_published);
-		pmp_thermal.gpu_published = pub;
-		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch,
-				      pub ? max(p->level[2], pmp_thermal.guard_level) : 8,
-				      pub ? p->last_ns : 0);
-	}
-	pr_debug("apple-pmp-thermal: power ns=%llu mc=%ld p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld p_level=%u e_level=%u gpu_level=%u error=%d\n",
-		now, pmp_thermal.cached_mc, mw[0], mw[1], mw[2], p->total_mw,
-		p->sustainable_mw, p->allowed_mw, p->credit_mj,
-		p->level[0], p->level[1], p->level[2], ret);
-	mutex_unlock(&pmp_thermal.lock);
-	if (held && start)
-		pr_info_ratelimited("apple-pmp-thermal: CPU rails read zero; holding the last power sample\n");
-	else if (ret && !held)
-		pr_warn_ratelimited("apple-pmp-thermal: power telemetry error %d, retaining minimum CPU/GPU ceilings\n",
-				    ret);
-	queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
-			   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
 }
 
 static umode_t apple_pmp_power_visible(const void *data,
@@ -809,6 +735,157 @@ static const struct apple_pmp_cooling_limits *apple_pmp_board_limits(void)
 	return apple_pmp_cooling_limits_for(!pmp_thermal.power.unbudgeted);
 }
 
+/* SMC transactions never run in the 5 ms raw-protection worker or while its
+ * mutex is held. A stalled SMC read expires both CPU/GPU budgets independently.
+ */
+static void apple_pmp_power_work(struct work_struct *work)
+{
+	struct apple_pmp_power_policy *p = &pmp_thermal.power;
+	unsigned int mw[3] = {}, active = BIT(0) | BIT(1);
+	/* Tag the read before sleeping in SMC. A replacement consumer must wait
+	 * for a read started in its own epoch, even if detach/attach was brief.
+	 */
+	u64 epoch = apple_pmp_gpu_epoch(pmp_thermal.sensors);
+	bool dark = false, zero = false, held = false, start = false;
+	int pressure = APPLE_PMP_PRESSURE_NONE;
+	int prev_pressure;
+	unsigned int prev_p, prev_e;
+	u64 now;
+	int ret;
+
+	ret = apple_pmp_power_read_rails(mw, &pressure);
+	/* The running reader cannot read zero on both CPU rails. A firmware
+	 * reset/all-zero image must not refill the energy bucket; an idle
+	 * system may still draw well under 0.1 W on all three rails.
+	 */
+	if (!ret && !mw[0] && !mw[1]) {
+		pmp_thermal.validated_smc_gen = 0;
+		pmp_thermal.pressure_valid = false;
+		pressure = APPLE_PMP_PRESSURE_NONE;
+		zero = true;
+		ret = -ENODATA;
+	}
+	/* Clock under the lock: a raw sample published while the SMC reads ran
+	 * must not make the unsigned age below wrap into a false -EAGAIN.
+	 */
+	mutex_lock(&pmp_thermal.lock);
+	now = ktime_get_ns();
+	prev_pressure = p->thermal_pressure;
+	prev_p = p->level[0];
+	prev_e = p->level[1];
+	/*
+	 * Every sensor dark (-ENODATA) is not a telemetry fault: the clusters are
+	 * powered down, the rails were read, and the thermal guard already holds
+	 * the floor for that sample. Skip this budget sample instead of resetting
+	 * every budget to full restriction, which then releases one step per
+	 * second and keeps a CPU that just woke up near its minimum for tens of
+	 * seconds. The GPU gets full protection for the dark sample instead.
+	 * A dark span longer than APPLE_PMP_POWER_STALE_NS still fails closed:
+	 * the guard and the GPU treat the budget as stale, and the first
+	 * sample after the span takes the policy's gap path.
+	 */
+	if (!ret && pmp_thermal.enabled && pmp_thermal.cached_error == -ENODATA &&
+	    now - pmp_thermal.cooling.last_ns <= 500000000ULL)
+		dark = true;
+	else if (!ret && (!pmp_thermal.enabled || pmp_thermal.cached_error ||
+			  now - pmp_thermal.cooling.last_ns > 500000000ULL))
+		ret = -EAGAIN;
+	if (ret)
+		pressure = APPLE_PMP_PRESSURE_NONE;
+	pmp_thermal.power_error = ret;
+	if (!ret)
+		memcpy(pmp_thermal.rail_mw, mw, sizeof(mw));
+	if (pmp_thermal.gpu_epoch != epoch) {
+		pmp_thermal.gpu_epoch = epoch;
+		pmp_thermal.gpu_published = false;
+		p->level[2] = 8;
+	}
+	if (epoch)
+		active |= BIT(2);
+	apple_pmp_power_set_active(p, active);
+	if (dark) {
+		/*
+		 * Nothing else restricts the GPU's budget while the sensors are
+		 * dark: a zero publication selects full protection, and the next
+		 * real budget sample republishes its level at once. On fan-cooled
+		 * boards there is no temperature-driven energy budget, so keep
+		 * rail freshness and hwmon totals current while dark instead of
+		 * turning a >2 s dark span into a fault clamp on wake.
+		 */
+		if (pressure >= APPLE_PMP_PRESSURE_SLEEPING) {
+			p->thermal_pressure = pressure;
+			if (prev_pressure < APPLE_PMP_PRESSURE_SLEEPING &&
+			    !apple_pmp_power_smc_pressure_active(p, now))
+				apple_pmp_power_smc_pressure(p, now);
+			else
+				apple_pmp_power_smc_pressure_clamp(p, now);
+		} else if (pressure >= APPLE_PMP_PRESSURE_TRAPPING && !p->unbudgeted) {
+			unsigned int i;
+
+			p->thermal_pressure = pressure;
+			p->credit_mj = 0;
+			p->sustainable_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+			p->allowed_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+			for (i = 0; i < 3; i++)
+				if ((p->active & BIT(i)) &&
+				    p->level[i] < APPLE_PMP_PRESSURE_TRAP_LEVEL)
+					p->level[i] = APPLE_PMP_PRESSURE_TRAP_LEVEL;
+			p->change_ns = now;
+		} else if (p->unbudgeted) {
+			apple_pmp_power_dark(p, now, mw);
+		}
+		pmp_thermal.gpu_published = false;
+		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch, 8, 0);
+	} else {
+		bool pub;
+
+		/*
+		 * With a fresh valid die sample the guard is live, so a zero CPU
+		 * rail image is a missing rail sample: apple_pmp_power_missing()
+		 * holds it on unbudgeted boards for at most the gap window.
+		 */
+		if (zero && pmp_thermal.enabled && !pmp_thermal.cached_error &&
+		    now - pmp_thermal.cooling.last_ns <= 500000000ULL) {
+			start = !p->zero_ns;
+			held = apple_pmp_power_missing(p, now);
+		} else {
+			apple_pmp_power_sample_pressure(p, now, mw,
+							pmp_thermal.cached_mc,
+							pressure, ret);
+		}
+		pub = (active & BIT(2)) && p->last_ns &&
+		      (!held || pmp_thermal.gpu_published);
+		pmp_thermal.gpu_published = pub;
+		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch,
+				      pub ? max(p->level[2], pmp_thermal.guard_level) : 8,
+				      pub ? p->last_ns : 0);
+	}
+	if (p->level[0] != prev_p || p->level[1] != prev_e ||
+	    pressure >= APPLE_PMP_PRESSURE_TRAPPING) {
+		apple_pmp_guard(pmp_thermal.enabled ? pmp_thermal.guard_level : 8);
+		if (pressure >= APPLE_PMP_PRESSURE_TRAPPING) {
+			WRITE_ONCE(pmp_thermal.fast_poll, true);
+			apple_pmp_poll_ensure_fast();
+		}
+	}
+	pr_debug("apple-pmp-thermal: power ns=%llu mc=%ld p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld p_level=%u e_level=%u gpu_level=%u mtpl=%d error=%d\n",
+		 now, pmp_thermal.cached_mc, mw[0], mw[1], mw[2], p->total_mw,
+		 p->sustainable_mw, p->allowed_mw, p->credit_mj,
+		 p->level[0], p->level[1], p->level[2], p->thermal_pressure, ret);
+	mutex_unlock(&pmp_thermal.lock);
+	if (!ret && pressure >= APPLE_PMP_PRESSURE_TRAPPING &&
+	    prev_pressure < pressure)
+		pr_warn_ratelimited("apple-pmp-thermal: SMC thermal pressure level %d; limiting CPU/GPU power\n",
+				    pressure);
+	if (held && start)
+		pr_info_ratelimited("apple-pmp-thermal: CPU rails read zero; holding the last power sample\n");
+	else if (ret && !held)
+		pr_warn_ratelimited("apple-pmp-thermal: power telemetry error %d, retaining minimum CPU/GPU ceilings\n",
+				    ret);
+	queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
+			   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
+}
+
 static int apple_pmp_smc_thermal_notify(struct notifier_block *nb,
 					unsigned long event, void *data)
 {
@@ -1079,6 +1156,9 @@ static void apple_pmp_thermal_cleanup(void)
 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
 	pmp_thermal.failed_reader = NULL;
+	pmp_thermal.validated_smc_gen = 0;
+	pmp_thermal.pressure_key = 0;
+	pmp_thermal.pressure_valid = false;
 	pmp_thermal.gpu_published = false;
 	pmp_thermal.sleep_paused_ns = 0;
 	pmp_thermal.setup_paused = false;
@@ -1252,6 +1332,22 @@ static bool apple_pmp_unbudgeted(void)
 	return false;
 }
 
+static smc_key apple_pmp_pressure_key(void)
+{
+	for_each_compatible_node_scoped(hwmon, NULL, "apple,smc-hwmon") {
+		const char *key;
+
+		if (!of_device_is_available(hwmon))
+			continue;
+		if (of_property_read_string(hwmon, "apple,thermal-pressure-key", &key))
+			continue;
+		if (strlen(key) == 4)
+			return __SMC_KEY((u8)key[0], (u8)key[1],
+					 (u8)key[2], (u8)key[3]);
+	}
+	return 0;
+}
+
 static int apple_pmp_thermal_setup(void)
 {
 	struct cpufreq_policy *policies[2];
@@ -1272,6 +1368,8 @@ static int apple_pmp_thermal_setup(void)
 	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++)
 		pmp_thermal.clusters[i].policy = policies[i];
 	unbudgeted = apple_pmp_unbudgeted();
+	pmp_thermal.pressure_key = apple_pmp_pressure_key();
+	pmp_thermal.pressure_valid = false;
 	trips = unbudgeted ? apple_pmp_trips : apple_pmp_trips_fanless;
 	n_trips = unbudgeted ? ARRAY_SIZE(apple_pmp_trips) : ARRAY_SIZE(apple_pmp_trips_fanless);
 
@@ -1402,6 +1500,9 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	if (!of_device_is_compatible(sensors->dev->of_node, "apple,t8132-pmp-v2"))
 		return -ENODEV;
 	pmp_thermal.sensors = sensors;
+	pmp_thermal.validated_smc_gen = 0;
+	pmp_thermal.pressure_key = 0;
+	pmp_thermal.pressure_valid = false;
 	pmp_thermal.gpu_published = false;
 	pmp_thermal.setup_paused = false;
 	pmp_thermal.sleep_paused_ns = 0;
