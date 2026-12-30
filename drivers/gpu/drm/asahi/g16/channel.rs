@@ -554,19 +554,55 @@ impl Firmware {
 
     /// Non-blocking update of the firmware idle power-off policy (`DevCtl::idle_power_off`).
     /// Keeps `GLOBALS_IDLE_POWER_OFF` synchronized for firmware re-import and skips posting if
-    /// the device-control ring still has an unconsumed record or firmware is halted, returning
-    /// `Ok(false)` so the caller retries on a later pass without stalling under `Shared::state`.
+    /// the device-control ring still has an unconsumed record, firmware is halted, or the GPU
+    /// cores are currently idle-power-gated (`Session::set_generation()` returns `EAGAIN`).
+    ///
+    /// When `allow_idle` is `true` and the GPU cores are already idle-power-gated with no
+    /// unconsumed device-control record pending, keeps `GLOBALS_IDLE_POWER_OFF = 1` and returns
+    /// `Ok(true)` so the caller releases the host hold cleanly without spinning while idle.
+    /// When `allow_idle` is `false` and `devctl` defers with `EAGAIN` or `EBUSY` before
+    /// publication, restores `GLOBALS_IDLE_POWER_OFF` and returns `Ok(false)` so the caller
+    /// retries on a later pass without stalling or fail-stopping under `Shared::state`.
     pub(crate) fn try_set_idle_power_off(&mut self, allow_idle: bool) -> Result<bool> {
         if self.init.halted()? || self.channels.devctl.read()? != self.channels.devctl_producer {
             return Ok(false);
         }
-        self.init.globals.as_ref().ok_or(ENODEV)?.w32(
-            super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
-            u32::from(allow_idle),
-        )?;
+        let prev = {
+            let globals = self.init.globals.as_ref().ok_or(ENODEV)?;
+            let prev = globals.r32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF)?;
+            globals.w32(
+                super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
+                u32::from(allow_idle),
+            )?;
+            prev
+        };
         wmb();
-        self.devctl(&DevCtl::idle_power_off(allow_idle), false)?;
-        Ok(true)
+        match self.devctl(&DevCtl::idle_power_off(allow_idle), false) {
+            Ok(()) => Ok(true),
+            Err(error) if error == EAGAIN => {
+                // `Session::set_generation()` saw the GPU idle-power-gated and returned before
+                // advancing the devctl producer or ringing the doorbell. For a release, the
+                // cores are already off with no pending control record, so keep `GLOBALS = 1`
+                // and drop the host hold; for an assert, restore `GLOBALS` and retry once awake.
+                if allow_idle {
+                    return Ok(true);
+                }
+                if let Some(globals) = self.init.globals.as_ref() {
+                    let _ = globals.w32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF, prev);
+                    wmb();
+                }
+                Ok(false)
+            }
+            Err(error) if error == EBUSY => {
+                // Firmware halted before posting: restore `GLOBALS` so recovery can run.
+                if let Some(globals) = self.init.globals.as_ref() {
+                    let _ = globals.w32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF, prev);
+                    wmb();
+                }
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Synchronously restores firmware-managed idle power-off before system sleep.
@@ -576,7 +612,11 @@ impl Firmware {
             u32::from(allow_idle),
         )?;
         wmb();
-        self.devctl(&DevCtl::idle_power_off(allow_idle), true)
+        match self.devctl(&DevCtl::idle_power_off(allow_idle), true) {
+            Ok(()) => Ok(()),
+            Err(error) if allow_idle && error == EAGAIN => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// The latched transport error: an RTKit crash or a refused RTKit buffer. The register
