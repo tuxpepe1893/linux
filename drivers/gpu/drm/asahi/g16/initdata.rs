@@ -102,7 +102,6 @@ pub(crate) fn build(
     adt: &GpuAdt,
     regs: &super::regs::Regs,
     enabled_cores: u32,
-    allow_idle: bool,
     objects: &mut Objects,
 ) -> Result<(InitData, Channels, u32)> {
     let abi = adt.layout.abi;
@@ -344,9 +343,6 @@ pub(crate) fn build(
             .ok_or(EINVAL)?,
         GFP_KERNEL,
     )?;
-    if allow_idle {
-        wire::set_runtime_idle_delays(layout, &mut images[id::GLOBALS]).map_err(|()| EINVAL)?;
-    }
     // Host startup policy: Main and PowerPerformance contain the top row, but the
     // published selectors remain S1 until the thermal owner admits a raise.
     for at in layout.pstate_selectors {

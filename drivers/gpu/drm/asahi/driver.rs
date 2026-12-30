@@ -1412,6 +1412,18 @@ impl AsahiPlatformDriver {
             snapshot,
             stats.is_some() && module_parameters::stats_export.value() != 0,
         )?;
+        if gpu.idle_power_off() {
+            if let Err(error) = crate::sysfs_exports::register_idle(
+                raw_dev,
+                crate::g16::power::IDLE_HOLD_MS.as_ptr(),
+            ) {
+                dev_warn!(
+                    pdev.as_ref(),
+                    "idle_off_delay_ms not registered: {:?}\n",
+                    error
+                );
+            }
+        }
         Ok(AsahiPlatformDriverData {
             binding,
             _device: reg.device().into(),

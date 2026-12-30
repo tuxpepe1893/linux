@@ -1213,7 +1213,6 @@ pub(crate) fn start(
             &session.adt,
             &session.regs,
             id.cores.count_ones(),
-            session.idle_power_off(),
             &mut objects,
         )?);
         if let Some((init, _, _)) = built.as_ref() {

@@ -31,6 +31,256 @@ pub(crate) const CLPC_IDLE_HOLD_NS: u64 = 2_000_000;
 /// within the lowest CLPC busy-share rungs.
 pub(crate) const FLOOR: u32 = 2;
 
+/// Native macOS/firmware shader-core idle power-off delay (ms). At or below this
+/// value, the host leaves firmware-managed idle power-off continuously armed so
+/// shader cores power-gate ~2 ms after each frame.
+pub(crate) const FIRMWARE_IDLE_OFF_MS: u32 = 2;
+/// Maximum allowed `idle_off_delay_ms` delay (matching G17 and `sysfs.c`).
+pub(crate) const IDLE_HOLD_MAX_MS: u32 = 1000;
+/// Adaptive host idle hold (ms) used for sustained/bursty GPU workloads when no
+/// explicit DT delay or sysfs override is configured, matching the 40 ms warm
+/// window that keeps 2 ms / 20 ms burst turnarounds off the cold wake path
+/// without keeping shader cores powered across paced 60/120 Hz desktop frames.
+pub(crate) const ADAPTIVE_BURST_HOLD_MS: u32 = 40;
+/// Continuous GPU busy duration (ns) that marks a workload GPU-bound for
+/// adaptive host idle hold (matching G17 `IDLE_HOLD_NS`).
+pub(crate) const IDLE_HOLD_BOUND_NS: u64 = 16_000_000;
+/// Retry interval (ns) when a host idle-hold release is deferred because the
+/// device-control ring is momentarily busy.
+pub(crate) const IDLE_HOLD_RETRY_NS: u64 = 1_000_000;
+/// Bit 31 of the atomic `IDLE_HOLD_MS` word set by `sysfs.c` on explicit user writes.
+pub(crate) const IDLE_HOLD_USER_OVERRIDE_BIT: u32 = 1 << 31;
+pub(crate) const IDLE_HOLD_MS_MASK: u32 = !IDLE_HOLD_USER_OVERRIDE_BIT;
+
+/// Decode a single atomic `IDLE_HOLD_MS` snapshot into `(hold_ms, user_overridden)`.
+pub(crate) const fn decode_idle_hold_policy(raw: u32) -> (u32, bool) {
+    (
+        raw & IDLE_HOLD_MS_MASK,
+        (raw & IDLE_HOLD_USER_OVERRIDE_BIT) != 0,
+    )
+}
+
+/// Validate an optional DT `apple,idle-off-delay-ms` property (2..=1000 ms).
+/// Absence preserves the native 2 ms firmware delay.
+#[allow(dead_code)]
+pub(crate) fn idle_delay(requested: Option<u32>) -> Result<u32, ()> {
+    let delay = requested.unwrap_or(FIRMWARE_IDLE_OFF_MS);
+    if !(FIRMWARE_IDLE_OFF_MS..=IDLE_HOLD_MAX_MS).contains(&delay) {
+        return Err(());
+    }
+    Ok(delay)
+}
+
+/// Effective host idle hold (ms) for the current workload and sysfs policy.
+///
+/// - When userspace explicitly wrote `idle_off_delay_ms` (`user_overridden`),
+///   honor the requested value unconditionally (`2` disables host hold even for
+///   bursty workloads; `> 2` holds cores powered for that duration after any job).
+/// - Otherwise, light paced desktop work (`!bound`) uses [`FIRMWARE_IDLE_OFF_MS`]
+///   (2 ms) so shader cores power-gate between 60/120 Hz frames, while sustained
+///   or back-to-back bursty work (`bound`) holds cores powered for `configured_ms`
+///   (if `> 2`) or [`ADAPTIVE_BURST_HOLD_MS`] (40 ms).
+pub(crate) const fn effective_idle_hold_ms(
+    configured_ms: u32,
+    user_overridden: bool,
+    bound: bool,
+) -> u32 {
+    if user_overridden {
+        if configured_ms < FIRMWARE_IDLE_OFF_MS {
+            FIRMWARE_IDLE_OFF_MS
+        } else if configured_ms > IDLE_HOLD_MAX_MS {
+            IDLE_HOLD_MAX_MS
+        } else {
+            configured_ms
+        }
+    } else if !bound {
+        FIRMWARE_IDLE_OFF_MS
+    } else if configured_ms > FIRMWARE_IDLE_OFF_MS {
+        configured_ms
+    } else {
+        ADAPTIVE_BURST_HOLD_MS
+    }
+}
+
+/// Action requested by [`IdleHold::step`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdleHoldAction {
+    None,
+    /// Send `DevCtl::idle_power_off(false)` to keep cores powered across short gaps.
+    Assert,
+    /// Send `DevCtl::idle_power_off(true)` to return to 2 ms firmware idle power-off.
+    Release,
+    /// Re-check after `ns` nanoseconds to release the hold once idle expires.
+    #[allow(dead_code)]
+    Recheck(u64),
+}
+
+/// Host-side adaptive GPU core idle hold for G16 firmware (`CORE_IDLE_OFF_DELAY = 2 ms`).
+///
+/// Mirrors G17's `Hold` + adaptive `effective_idle_hold_ms` policy: light paced
+/// 60/120 Hz compositor frames never assert a host hold, letting firmware power-gate
+/// the GPU shader cores 2 ms after each frame. Sustained flights (>= 16 ms) or
+/// rapid back-to-back submissions (< 2 ms inter-flight gaps) assert the hold and
+/// release it after the hold window expires idle.
+pub(crate) struct IdleHold {
+    active: bool,
+    submissions: u64,
+    seen: u64,
+    idle_since: Option<u64>,
+    busy_since: Option<u64>,
+    last_drain_ns: Option<u64>,
+    burst_streak: u32,
+    bound: bool,
+}
+
+impl IdleHold {
+    pub(crate) const fn new() -> Self {
+        Self {
+            active: false,
+            submissions: 0,
+            seen: 0,
+            idle_since: None,
+            busy_since: None,
+            last_drain_ns: None,
+            burst_streak: 0,
+            bound: false,
+        }
+    }
+
+    /// Whether the host currently holds `DevCtl::idle_power_off(false)`.
+    pub(crate) fn holding(&self) -> bool {
+        self.active
+    }
+
+    /// Records a flight publication at `now` ns.
+    pub(crate) fn note_busy(&mut self, now: u64) {
+        self.submissions = self.submissions.wrapping_add(1);
+        self.idle_since = None;
+        if self.busy_since.is_none() {
+            if let Some(drained_at) = self.last_drain_ns.take() {
+                let gap = now.saturating_sub(drained_at);
+                if gap < BURST_GAP_NS {
+                    self.burst_streak = self.burst_streak.saturating_add(1);
+                    if self.burst_streak >= BURST_STREAK_ON {
+                        self.bound = true;
+                    }
+                } else {
+                    self.burst_streak = 0;
+                    if !self.active {
+                        self.bound = false;
+                    }
+                }
+            }
+            self.busy_since = Some(now.max(1));
+        }
+    }
+
+    /// Records flight drain (queue empty) at `now` ns.
+    pub(crate) fn note_idle(&mut self, now: u64) {
+        if let Some(started) = self.busy_since.take() {
+            if now.saturating_sub(started) >= IDLE_HOLD_BOUND_NS {
+                self.bound = true;
+            }
+            self.last_drain_ns = Some(now.max(1));
+        }
+    }
+
+    /// Evaluates whether the host hold should be asserted, kept, or released.
+    pub(crate) fn step(
+        &mut self,
+        now: u64,
+        in_flight: bool,
+        configured_ms: u32,
+        user_overridden: bool,
+    ) -> IdleHoldAction {
+        if in_flight {
+            if let Some(started) = self.busy_since {
+                if now.saturating_sub(started) >= IDLE_HOLD_BOUND_NS {
+                    self.bound = true;
+                }
+            } else {
+                self.busy_since = Some(now.max(1));
+            }
+        } else if self.busy_since.is_some() {
+            self.note_idle(now);
+        }
+
+        let hold_ms = effective_idle_hold_ms(configured_ms, user_overridden, self.bound);
+        let enabled = hold_ms > FIRMWARE_IDLE_OFF_MS;
+        let fresh = self.submissions != self.seen;
+        self.seen = self.submissions;
+
+        if in_flight || fresh {
+            self.idle_since = None;
+        }
+        if !self.active {
+            return if enabled && (in_flight || fresh) {
+                IdleHoldAction::Assert
+            } else {
+                IdleHoldAction::None
+            };
+        }
+        if in_flight {
+            return if enabled {
+                IdleHoldAction::None
+            } else {
+                IdleHoldAction::Release
+            };
+        }
+        let hold_ns = if enabled {
+            u64::from(hold_ms) * 1_000_000
+        } else {
+            0
+        };
+        let since = *self.idle_since.get_or_insert(now.max(1));
+        let idle = now.saturating_sub(since);
+        if idle >= hold_ns {
+            IdleHoldAction::Release
+        } else {
+            IdleHoldAction::Recheck(hold_ns - idle)
+        }
+    }
+
+    /// Marks `DevCtl::idle_power_off(false)` as successfully posted.
+    pub(crate) fn asserted(&mut self) {
+        self.active = true;
+    }
+
+    /// Marks `DevCtl::idle_power_off(true)` as successfully posted.
+    pub(crate) fn released(&mut self) {
+        self.active = false;
+        self.idle_since = None;
+        self.bound = false;
+        self.burst_streak = 0;
+    }
+
+    /// Clears all host hold tracking (system sleep, restart, or fail-stop).
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Remaining nanoseconds before an active hold needs an idle poll to release it.
+    pub(crate) fn recheck_ns(
+        &self,
+        now: u64,
+        configured_ms: u32,
+        user_overridden: bool,
+    ) -> Option<u64> {
+        if !self.active {
+            return None;
+        }
+        let hold_ms = effective_idle_hold_ms(configured_ms, user_overridden, self.bound);
+        if hold_ms <= FIRMWARE_IDLE_OFF_MS {
+            return Some(IDLE_HOLD_RETRY_NS);
+        }
+        let hold_ns = u64::from(hold_ms) * 1_000_000;
+        let elapsed = self
+            .idle_since
+            .map_or(0, |since| now.saturating_sub(since));
+        Some(hold_ns.saturating_sub(elapsed).max(IDLE_HOLD_RETRY_NS))
+    }
+}
+
 /// Completion polling must not turn into a PMP MMIO read on every pass.
 pub(crate) fn read_due(last: Option<u64>, now: u64) -> bool {
     last.is_none_or(|last| now.wrapping_sub(last) >= SAMPLE_NS)
@@ -1612,5 +1862,128 @@ mod tests {
         g.busy(t);
         assert!(g.ramp_due(t, 8));
         assert_eq!(g.govern(t, 8, true), 8);
+    }
+
+    #[test]
+    fn idle_delay_validation_and_policy_decoding() {
+        assert_eq!(idle_delay(None), Ok(FIRMWARE_IDLE_OFF_MS));
+        assert_eq!(idle_delay(Some(2)), Ok(2));
+        assert_eq!(idle_delay(Some(16)), Ok(16));
+        assert_eq!(idle_delay(Some(1000)), Ok(1000));
+        assert_eq!(idle_delay(Some(0)), Err(()));
+        assert_eq!(idle_delay(Some(1)), Err(()));
+        assert_eq!(idle_delay(Some(1001)), Err(()));
+
+        assert_eq!(decode_idle_hold_policy(2), (2, false));
+        assert_eq!(
+            decode_idle_hold_policy(40 | IDLE_HOLD_USER_OVERRIDE_BIT),
+            (40, true)
+        );
+        // Adaptive mode drops light paced frames to 2 ms and holds bound bursts at 40 ms (or DT).
+        assert_eq!(effective_idle_hold_ms(2, false, false), 2);
+        assert_eq!(effective_idle_hold_ms(40, false, false), 2);
+        assert_eq!(effective_idle_hold_ms(2, false, true), ADAPTIVE_BURST_HOLD_MS);
+        assert_eq!(effective_idle_hold_ms(16, false, true), 16);
+        // Explicit user sysfs overrides always win (e.g. battery 2 ms disables hold even when bound).
+        assert_eq!(effective_idle_hold_ms(2, true, true), 2);
+        assert_eq!(effective_idle_hold_ms(100, true, false), 100);
+    }
+
+    #[test]
+    fn idle_hold_lets_paced_desktop_power_gate_between_frames() {
+        let mut hold = IdleHold::new();
+        // 60 Hz (16.67 ms period, 1 ms render) and 120 Hz (8.33 ms period, 1 ms render) frames
+        // must never assert a host hold in adaptive mode, so shader cores power-gate in 2 ms.
+        for period_ns in [16_666_667u64, 8_333_333u64] {
+            let mut now = 1_000_000_000u64;
+            for _ in 0..30 {
+                hold.note_busy(now);
+                assert_eq!(hold.step(now, true, 2, false), IdleHoldAction::None);
+                now += 1_000_000;
+                hold.note_idle(now);
+                assert_eq!(hold.step(now, false, 2, false), IdleHoldAction::None);
+                assert!(!hold.holding());
+                assert_eq!(hold.recheck_ns(now, 2, false), None);
+                now += period_ns - 1_000_000;
+            }
+        }
+    }
+
+    #[test]
+    fn idle_hold_asserts_on_rapid_burst_and_releases_after_40ms() {
+        let mut hold = IdleHold::new();
+        let mut now = 2_000_000_000u64;
+        // 4 consecutive sub-2ms inter-flight turnarounds trigger adaptive burst hold.
+        for i in 0..=BURST_STREAK_ON {
+            hold.note_busy(now);
+            let act = hold.step(now, true, 2, false);
+            if i < BURST_STREAK_ON {
+                assert_eq!(act, IdleHoldAction::None);
+            } else {
+                assert_eq!(act, IdleHoldAction::Assert);
+                hold.asserted();
+            }
+            now += 500_000;
+            hold.note_idle(now);
+            now += 500_000;
+        }
+        assert!(hold.holding());
+        // Idle countdown: 40 ms hold before releasing back to 2 ms firmware idle.
+        let drain_at = now;
+        assert_eq!(
+            hold.step(drain_at, false, 2, false),
+            IdleHoldAction::Recheck(40_000_000)
+        );
+        assert_eq!(
+            hold.recheck_ns(drain_at + 10_000_000, 2, false),
+            Some(30_000_000)
+        );
+        assert_eq!(
+            hold.step(drain_at + 39_999_999, false, 2, false),
+            IdleHoldAction::Recheck(1)
+        );
+        assert_eq!(
+            hold.step(drain_at + 40_000_000, false, 2, false),
+            IdleHoldAction::Release
+        );
+        hold.released();
+        assert!(!hold.holding());
+        assert_eq!(hold.recheck_ns(drain_at + 40_000_000, 2, false), None);
+    }
+
+    #[test]
+    fn idle_hold_respects_user_sysfs_override_and_battery_drop() {
+        let mut hold = IdleHold::new();
+        let now = 3_000_000_000u64;
+        // Explicit sysfs=25 ms holds even a single light frame.
+        hold.note_busy(now);
+        assert_eq!(hold.step(now, true, 25, true), IdleHoldAction::Assert);
+        hold.asserted();
+        hold.note_idle(now + 1_000_000);
+        assert_eq!(
+            hold.step(now + 1_000_000, false, 25, true),
+            IdleHoldAction::Recheck(25_000_000)
+        );
+        // Switching to battery (sysfs=2 ms) releases the hold immediately without waiting 25 ms.
+        assert_eq!(
+            hold.step(now + 2_000_000, false, 2, true),
+            IdleHoldAction::Release
+        );
+        hold.released();
+        assert!(!hold.holding());
+        // Even a continuous >=16 ms flight stays at 2 ms when user pinned sysfs=2.
+        hold.note_busy(now + 5_000_000);
+        assert_eq!(
+            hold.step(now + 25_000_000, true, 2, true),
+            IdleHoldAction::None
+        );
+        // Reset clears active hold state for sleep/fail-stop.
+        hold.note_busy(now + 30_000_000);
+        assert_eq!(hold.step(now + 30_000_000, true, 25, true), IdleHoldAction::Assert);
+        hold.asserted();
+        assert!(hold.holding());
+        hold.reset();
+        assert!(!hold.holding());
+        assert_eq!(hold.recheck_ns(now + 31_000_000, 25, true), None);
     }
 }

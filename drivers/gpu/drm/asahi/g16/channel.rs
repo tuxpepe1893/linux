@@ -552,6 +552,33 @@ impl Firmware {
         )
     }
 
+    /// Non-blocking update of the firmware idle power-off policy (`DevCtl::idle_power_off`).
+    /// Keeps `GLOBALS_IDLE_POWER_OFF` synchronized for firmware re-import and skips posting if
+    /// the device-control ring still has an unconsumed record or firmware is halted, returning
+    /// `Ok(false)` so the caller retries on a later pass without stalling under `Shared::state`.
+    pub(crate) fn try_set_idle_power_off(&mut self, allow_idle: bool) -> Result<bool> {
+        if self.init.halted()? || self.channels.devctl.read()? != self.channels.devctl_producer {
+            return Ok(false);
+        }
+        self.init.globals.as_ref().ok_or(ENODEV)?.w32(
+            super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
+            u32::from(allow_idle),
+        )?;
+        wmb();
+        self.devctl(&DevCtl::idle_power_off(allow_idle), false)?;
+        Ok(true)
+    }
+
+    /// Synchronously restores firmware-managed idle power-off before system sleep.
+    pub(crate) fn set_idle_power_off_sync(&mut self, allow_idle: bool) -> Result {
+        self.init.globals.as_ref().ok_or(ENODEV)?.w32(
+            super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
+            u32::from(allow_idle),
+        )?;
+        wmb();
+        self.devctl(&DevCtl::idle_power_off(allow_idle), true)
+    }
+
     /// The latched transport error: an RTKit crash or a refused RTKit buffer. The register
     /// and UAT checks of [`Session::check`] run once per pass, in its callers.
     pub(crate) fn transport_error(&self) -> Option<Error> {

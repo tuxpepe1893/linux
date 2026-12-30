@@ -117,7 +117,7 @@
 		 */
 		cpu-die-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <48000>;
@@ -191,7 +191,7 @@
 
 		cpu-e0-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <2000>;
@@ -237,7 +237,7 @@
 
 		cpu-e1-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <2000>;
@@ -283,7 +283,7 @@
 
 		cpu-e2-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <2000>;
@@ -329,7 +329,7 @@
 
 		cpu-e3-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <2000>;
@@ -375,7 +375,7 @@
 
 		cpu-p00-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -423,7 +423,7 @@
 
 		cpu-p01-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -471,7 +471,7 @@
 
 		cpu-p02-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -519,7 +519,7 @@
 
 		cpu-p03-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -567,7 +567,7 @@
 
 		cpu-p04-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -615,7 +615,7 @@
 
 		cpu-p05-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -663,7 +663,7 @@
 
 		cpu-p10-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -711,7 +711,7 @@
 
 		cpu-p11-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -759,7 +759,7 @@
 
 		cpu-p12-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -807,7 +807,7 @@
 
 		cpu-p13-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -855,7 +855,7 @@
 
 		cpu-p14-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -903,7 +903,7 @@
 
 		cpu-p15-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;

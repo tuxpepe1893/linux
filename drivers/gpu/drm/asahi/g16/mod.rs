@@ -67,7 +67,7 @@ mod object;
 mod params;
 mod poll;
 mod pools;
-mod power;
+pub(crate) mod power;
 mod queue;
 mod recovery;
 mod regs;
@@ -749,6 +749,8 @@ pub(crate) struct Gpu {
     pub(crate) id: regs::Identity,
     /// Highest firmware performance state, kHz.
     pub(crate) max_frequency_khz: u32,
+    /// Whether this firmware layout permits autonomous GPU idle power-off.
+    idle_power_off: bool,
     ids: gpu::SequenceIDs,
     pub(crate) shared: Arc<Shared>,
     /// The adopted UAT, for creating and binding user VMs without the device lock.
@@ -793,6 +795,7 @@ impl Gpu {
         let max_pstate = state_frequencies.map_or(0, |s| s.max_pstate());
         let sample_at_startup =
             admitted.adt.layout.idle_power_off && power.arm_startup_sampling();
+        let idle_power_off = admitted.adt.layout.idle_power_off;
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
@@ -911,6 +914,7 @@ impl Gpu {
                 abi,
                 id,
                 max_frequency_khz,
+                idle_power_off,
                 ids: Default::default(),
                 shared,
                 uat,
@@ -921,6 +925,13 @@ impl Gpu {
             GFP_KERNEL,
         )?;
         gpu.retain()?;
+        if idle_power_off {
+            dev_info!(
+                dev.as_ref(),
+                "GPU idle power-off delay: {} ms (adaptive)\n",
+                power::idle_hold_policy().0
+            );
+        }
         if sample_at_startup {
             gpu.shared.poll_now();
         }
@@ -939,6 +950,11 @@ impl Gpu {
     /// which holds the [`Firmware`] (or the [`boot::Orphan`] of a failed start) until reboot.
     pub(crate) fn retain(&self) -> Result {
         boot::glue::retain_module()
+    }
+
+    /// Whether this GPU firmware supports autonomous idle power-off and host idle-hold policy.
+    pub(crate) fn idle_power_off(&self) -> bool {
+        self.idle_power_off
     }
 }
 

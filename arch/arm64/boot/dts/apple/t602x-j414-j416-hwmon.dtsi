@@ -414,7 +414,7 @@
 	thermal-zones {
 		cpu-e0-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <1324>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(3)>;	/* Te06 */
 
@@ -446,7 +446,7 @@
 
 		cpu-p00-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(6)>;	/* Tp02 */
 
@@ -478,7 +478,7 @@
 
 		cpu-p01-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(9)>;	/* Tp06 */
 
@@ -510,7 +510,7 @@
 
 		cpu-p02-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(12)>;	/* Tp0A */
 
@@ -542,7 +542,7 @@
 
 		cpu-p03-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(15)>;	/* Tp0E */
 
@@ -574,7 +574,7 @@
 
 		cpu-p04-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(18)>;	/* Tp0Y */
 
@@ -606,7 +606,7 @@
 
 		cpu-p05-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(21)>;	/* Tp0c */
 
@@ -638,7 +638,7 @@
 
 		cpu-p06-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(24)>;	/* Tp0g */
 
@@ -670,7 +670,7 @@
 
 		cpu-p07-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(27)>;	/* Tp0k */
 
@@ -702,7 +702,7 @@
 
 		cpu-p10-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(30)>;	/* Tp1C */
 
@@ -734,7 +734,7 @@
 
 		cpu-p11-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(33)>;	/* Tp1G */
 
@@ -766,7 +766,7 @@
 
 		cpu-p12-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(36)>;	/* Tp1K */
 
@@ -798,7 +798,7 @@
 
 		cpu-p13-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(39)>;	/* Tp1O */
 
@@ -830,7 +830,7 @@
 
 		cpu-p14-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(42)>;	/* Tp1i */
 
@@ -862,7 +862,7 @@
 
 		cpu-p15-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(45)>;	/* Tp1m */
 
@@ -894,7 +894,7 @@
 
 		cpu-p16-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(48)>;	/* Tp1q */
 
@@ -926,7 +926,7 @@
 
 		cpu-p17-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			sustainable-power = <8864>;
 			thermal-sensors = <&smc_hwmon SMC_CPU_CHANNEL(51)>;	/* Tp1u */
 

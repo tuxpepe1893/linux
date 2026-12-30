@@ -130,25 +130,29 @@ fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 }
 
 impl Shared {
-    /// Finish reporting the drain, then let utilization and cooling decay on their own cadences.
+    /// Finish reporting the drain, then let utilization, host idle hold and cooling decay on
+    /// their own cadences.
     fn arm_idle_power_poll(self: &Arc<Self>, firmware: &Firmware) {
         if firmware.recovery.failed().is_some() {
             return;
         }
-        let delay_ns = if firmware.power.needs_drain_poll() {
-            super::power::policy::CLPC_IDLE_HOLD_NS
+        let base_ns = if firmware.power.needs_drain_poll() {
+            Some(super::power::policy::CLPC_IDLE_HOLD_NS)
         } else if firmware.power.utilization.decaying() {
-            super::power::policy::WINDOW_NS
+            Some(super::power::policy::WINDOW_NS)
         } else if firmware.power.backstop_releasing() {
-            super::power::policy::ZONE_RELEASE_NS
+            Some(super::power::policy::ZONE_RELEASE_NS)
         } else {
             let ms = firmware.power.startup_poll_ms();
-            if ms == 0 {
-                return;
-            }
-            u64::from(ms) * 1_000_000
+            (ms != 0).then(|| u64::from(ms) * 1_000_000)
         };
-        self.mod_poll(kernel::time::msecs_to_jiffies((delay_ns / 1_000_000) as u32).max(1));
+        let hold_ns = firmware
+            .power
+            .idle_hold_recheck_ns(now_ns(), firmware.session.idle_power_off());
+        let Some(delay_ns) = [base_ns, hold_ns].into_iter().flatten().min() else {
+            return;
+        };
+        self.mod_poll(kernel::time::msecs_to_jiffies(delay_ns.div_ceil(1_000_000) as u32).max(1));
     }
 
     /// Queues the backup poll for idle housekeeping that a pass skipped inside its cadence, at
@@ -377,11 +381,12 @@ impl Shared {
                     };
                 }
             }
-            if pub_res.is_ok()
-                && !firmware.engine.flights.is_empty()
-                && firmware.power.needs_ramp(now)
-            {
-                pub_res = firmware.service_power();
+            if pub_res.is_ok() && !firmware.engine.flights.is_empty() {
+                if firmware.power.needs_ramp(now) {
+                    pub_res = firmware.service_power();
+                } else {
+                    pub_res = firmware.service_idle_hold(now);
+                }
             }
             if let Err(error) = pub_res {
                 firmware.fail_stop(error, done);
@@ -2006,6 +2011,7 @@ impl Firmware {
             self.engine.stats.idle_from_ns = now_ns();
             self.power.utilization.idle(self.engine.stats.idle_from_ns);
             self.power.note_clpc_idle(self.engine.stats.idle_from_ns);
+            self.power.note_idle_hold_idle(self.engine.stats.idle_from_ns);
             self.power.report_work(false);
         }
         // The next prefix on the retired flight's pipe/pair starts executing about now.
