@@ -421,6 +421,9 @@ impl Firmware {
         self.power_calls += 1;
         Ok(())
     }
+    fn service_idle_hold(&mut self, _now: u64) -> Result {
+        Ok(())
+    }
     fn drain_rings(&mut self) -> Result {
         Ok(())
     }

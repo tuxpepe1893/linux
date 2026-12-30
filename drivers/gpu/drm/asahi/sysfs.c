@@ -408,10 +408,10 @@ int asahi_sysfs_register(struct device *dev, const void *snapshot,
 EXPORT_SYMBOL_GPL(asahi_sysfs_register);
 
 /*
- * G17: GPU idle power-off delay (ms, 2-1000). On T6040/25G83 the firmware powers the GPU cores
- * off after 2 ms idle and reads its own delay only at boot; above 2 the driver holds the cores
- * powered until the GPU has been idle this long (power::IDLE_HOLD_MS). Each wake-up there costs
- * about 1 ms, so userspace may lengthen it on AC power.
+ * G16/G17: GPU idle power-off delay (ms, 2-1000). The firmware powers the GPU cores off after
+ * 2 ms idle and reads its own delay only at boot; above 2 the driver holds the cores powered
+ * until the GPU has been idle this long (power::IDLE_HOLD_MS). Each wake-up costs about 1 ms,
+ * so userspace may lengthen it on AC power or pin it to 2 ms on battery.
  */
 static u32 *asahi_idle_word;
 

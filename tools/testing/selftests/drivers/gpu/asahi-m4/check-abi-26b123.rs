@@ -579,11 +579,23 @@ fn catalog() {
     let (a, b) = (FwAbi::V25G83.devctl(), FwAbi::V26B123.devctl());
     assert_eq!((a.import_globals, a.nop, a.grow_reply), (0x34, 0x1a, 7));
     assert_eq!((b.import_globals, b.nop, b.grow_reply), (0x35, 0x19, 7));
+    // Native macOS idle delays (2 ms core, 40 ms Fender) stay in GLOBALS so light desktop
+    // frames power-gate cores between frames; host adaptive idle hold extends bursts via DevCtl.
     for layout in [&wire::V26B123, &wire::G15S_26B123] {
-        let mut globals = vec![0u8; layout.object_size[wire::id::GLOBALS]];
-        wire::set_runtime_idle_delays(layout, &mut globals).unwrap();
-        assert_eq!(&globals[0x9bc..0x9c0], &40u32.to_le_bytes());
-        assert_eq!(&globals[0x9c0..0x9c4], &2u32.to_le_bytes());
+        let mut inp = input();
+        inp.loader_va = core::array::from_fn(|i| match layout.slot(i) {
+            Some(_) if layout.loaders[i].length != 0 => {
+                HOST + 0x5000000 + i as u64 * 0x100000 + (layout.loaders[i].pa & 0x3fff)
+            }
+            _ => 0,
+        });
+        let mut buffers: [Vec<u8>; wire::OBJECT_COUNT] =
+            core::array::from_fn(|i| vec![0u8; layout.object_size[i]]);
+        let mut slices = buffers.each_mut().map(|b| b.as_mut_slice());
+        wire::encode_for(layout, &mut slices, &inp, 10).unwrap();
+        let globals = &buffers[id::GLOBALS];
+        assert_eq!(&globals[0x9bc..0x9c0], &2u32.to_le_bytes());
+        assert_eq!(&globals[0x9c0..0x9c4], &40u32.to_le_bytes());
         assert_eq!(&globals[0x30..0x34], &[0; 4]);
     }
     // FirmwareData, selectors, register map.

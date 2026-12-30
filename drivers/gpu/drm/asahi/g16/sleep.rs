@@ -108,6 +108,7 @@ impl Firmware {
         self.session.regs.set_asc_control(control | ASC_RUN)?;
         regs::mb();
         self.session.rtkit.boot()?;
+        self.power.idle_hold.reset();
         if self.session.idle_power_off() {
             match super::channel::devctl_submit(
                 &mut self.session,
@@ -341,6 +342,7 @@ impl Shared {
                 Some(firmware) => firmware
                     .sleep_quiet()
                     .and_then(|quiet| if quiet { Ok(()) } else { Err(EBUSY) })
+                    .and_then(|_| firmware.release_idle_hold_for_sleep())
                     .and_then(|_| {
                         if self.leave_for_commit(firmware, stop, quiet, sram) {
                             if early {

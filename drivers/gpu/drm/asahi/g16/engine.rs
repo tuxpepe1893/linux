@@ -4841,6 +4841,7 @@ impl Firmware {
         let now = s.pub_ns;
         self.power.utilization.busy(now);
         self.power.note_clpc_busy(now);
+        self.power.note_idle_hold_busy(now);
     }
 }
 

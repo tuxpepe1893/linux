@@ -18,14 +18,26 @@
 
 pub(crate) mod policy;
 
-use core::{ffi::c_void, ptr::NonNull};
-use kernel::{device, prelude::*, sync::aref::ARef};
+use core::{
+    ffi::c_void,
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering},
+};
+use kernel::{c_str, device, prelude::*, sync::aref::ARef};
 
 use super::fw::initdata;
 use super::recovery::now_ns;
 use super::regs::wmb;
 use super::Firmware;
 use policy::{COOLING_MAX, TOP_DEFAULT};
+
+/// Idle hold policy (ms, 2..=1000) initialized from optional DT `apple,idle-off-delay-ms`
+/// and overridable via the `idle_off_delay_ms` sysfs attribute (which sets bit 31).
+pub(crate) static IDLE_HOLD_MS: AtomicU32 = AtomicU32::new(policy::FIRMWARE_IDLE_OFF_MS);
+
+pub(crate) fn idle_hold_policy() -> (u32, bool) {
+    policy::decode_idle_hold_policy(IDLE_HOLD_MS.load(Ordering::Relaxed))
+}
 
 // The three Globals p-state selectors: 0x88, 0x8c and 0x98 in 25G83; four bytes later in
 // 26B123, which inserted a word at 0x38.
@@ -291,6 +303,8 @@ pub(crate) struct Power {
     clpc_hold: policy::ClpcHold,
     /// Per-window GPU busy share reported to `clpc` for DT memory-state ladders.
     clpc_busy: policy::ClpcBusyShare,
+    /// Adaptive host-side shader-core idle hold (`DevCtl::idle_power_off`).
+    pub(crate) idle_hold: policy::IdleHold,
     pmp_floor: PmpFloorBusy,
     cooling: Cooling,
     /// Fail-closed thermal-zone backstop used when the GPU DT node has no `apple,pmp`.
@@ -329,11 +343,18 @@ impl Power {
         // First: a CLPC that has not probed yet defers before the PMP vote.
         let clpc = Demand::new(dev)?;
         let cooling = Cooling::new(dev)?;
+        let requested_idle = match dev.of_node() {
+            Some(node) => node.get_opt_property(c_str!("apple,idle-off-delay-ms"))?,
+            None => None,
+        };
+        let idle_delay = policy::idle_delay(requested_idle).map_err(|()| EINVAL)?;
+        IDLE_HOLD_MS.store(idle_delay, Ordering::Relaxed);
         let pmp_initial = if cooling.is_pmp { COOLING_MAX } else { 0 };
         Ok(Self {
             clpc,
             clpc_hold: policy::ClpcHold::new(),
             clpc_busy: policy::ClpcBusyShare::new(),
+            idle_hold: policy::IdleHold::new(),
             pmp_floor: PmpFloorBusy(false),
             zone_fast: !cooling.is_pmp,
             cooling,
@@ -418,6 +439,26 @@ impl Power {
         self.clpc_busy.idle(now);
     }
 
+    /// Records GPU publication at `now` for adaptive host core idle-hold tracking.
+    pub(crate) fn note_idle_hold_busy(&mut self, now: u64) {
+        self.idle_hold.note_busy(now);
+    }
+
+    /// Records GPU drain at `now` for adaptive host core idle-hold tracking.
+    pub(crate) fn note_idle_hold_idle(&mut self, now: u64) {
+        self.idle_hold.note_idle(now);
+    }
+
+    /// Remaining nanoseconds until an active host idle hold needs an idle poll to release.
+    pub(crate) fn idle_hold_recheck_ns(&self, now: u64, allow_idle: bool) -> Option<u64> {
+        if !allow_idle {
+            return None;
+        }
+        let (configured_ms, user_overridden) = idle_hold_policy();
+        self.idle_hold
+            .recheck_ns(now, configured_ms, user_overridden)
+    }
+
     /// Reports a change of work in flight to the CLPC: the memory and fabric
     /// floor follows it, held for [`policy::CLPC_IDLE_HOLD_NS`] after drain.
     pub(crate) fn report_work(&mut self, in_flight: bool) {
@@ -447,6 +488,7 @@ impl Power {
     pub(crate) fn release_clpc_now(&mut self) {
         self.pmp_floor.report(false);
         self.clpc_busy.clear_active();
+        self.idle_hold.reset();
         if self.clpc_hold.release_now() {
             self.clpc.set_active(false);
         }
@@ -564,6 +606,54 @@ impl Power {
 }
 
 impl Firmware {
+    /// Drives adaptive host-side GPU core idle hold (`DevCtl::idle_power_off`) when the
+    /// firmware supports autonomous idle power-off. Light paced desktop frames stay at the
+    /// firmware's 2 ms core idle delay; sustained/bursty workloads or explicit sysfs overrides
+    /// hold the cores awake and release once idle expires.
+    pub(crate) fn service_idle_hold(&mut self, now: u64) -> Result {
+        if !self.session.idle_power_off()
+            || self.recovery.failed().is_some()
+            || self.session.shared.sleeping.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let (configured_ms, user_overridden) = idle_hold_policy();
+        let in_flight = !self.engine.flights.is_empty();
+        for _ in 0..2 {
+            match self
+                .power
+                .idle_hold
+                .step(now, in_flight, configured_ms, user_overridden)
+            {
+                policy::IdleHoldAction::None | policy::IdleHoldAction::Recheck(_) => return Ok(()),
+                policy::IdleHoldAction::Assert => {
+                    if self.try_set_idle_power_off(false)? {
+                        self.power.idle_hold.asserted();
+                    } else {
+                        return Ok(());
+                    }
+                }
+                policy::IdleHoldAction::Release => {
+                    if self.try_set_idle_power_off(true)? {
+                        self.power.idle_hold.released();
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases any held GPU idle policy before system sleep so the firmware enters sleep
+    /// with `GLOBALS_IDLE_POWER_OFF = 1` and `DevCtl::idle_power_off(true)` active.
+    pub(crate) fn release_idle_hold_for_sleep(&mut self) -> Result {
+        if self.session.idle_power_off() && self.power.idle_hold.holding() {
+            self.set_idle_power_off_sync(true)?;
+        }
+        self.power.idle_hold.reset();
+        Ok(())
+    }
+
     /// Runs after firmware acceptance, before publication and while polling
     /// active work. Provider, governor and budget reads occur at most every
     /// 5 ms, independently of completion polling. Only the three
@@ -574,6 +664,7 @@ impl Firmware {
             return Err(error);
         }
         let now = now_ns();
+        self.service_idle_hold(now)?;
         let idle = self.engine.flights.is_empty();
         if idle && self.power.clpc_hold.expire(now) {
             self.power.clpc.set_active(false);

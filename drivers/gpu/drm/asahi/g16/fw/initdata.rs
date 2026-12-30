@@ -686,18 +686,14 @@ const fn runs_fit(runs: &[Run], size: usize) -> bool {
 }
 
 // 25G83 offsets; later layouts move both delay words together.
+// macOS uses 2 ms for shader-core power-off followed by 40 ms for Fender power-off.
+// Host-side adaptive idle hold (DevCtl::idle_power_off) extends core residency only
+// for sustained/bursty workloads or explicit idle_off_delay_ms sysfs overrides,
+// allowing light paced 60/120 Hz desktop frames to power-gate cores between frames.
 const CORE_IDLE_OFF_DELAY: usize = 0x9b8;
 const FENDER_IDLE_OFF_DELAY: usize = 0x9bc;
 const SHORT_IDLE_MS: u32 = 2;
 const LONG_IDLE_MS: u32 = 40;
-
-/// The core and Fender off timers run in sequence. Use the longer interval
-/// before core power-off so a short gap between submissions can resume at once.
-/// The complete domain still falls idle after the same total interval.
-pub(crate) fn set_runtime_idle_delays(layout: &Layout, globals: &mut [u8]) -> Result<(), ()> {
-    put32(globals, remap(layout.globals, CORE_IDLE_OFF_DELAY, 4)?, LONG_IDLE_MS)?;
-    put32(globals, remap(layout.globals, FENDER_IDLE_OFF_DELAY, 4)?, SHORT_IDLE_MS)
-}
 
 /// Fixed 25G83 GLOBALS words remapped into every ABI; shared by `encode_for` and `layout_fits`.
 const GLOBALS_FIXED: &[(usize, u32)] = &[
