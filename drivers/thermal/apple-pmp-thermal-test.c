@@ -363,6 +363,50 @@ static void pmp_test_smc_thermal_sleep_cuts_power(struct kunit *test)
 	KUNIT_EXPECT_NE(test, pmp_test_gpu_pub_ns, 0ULL);
 }
 
+/* Trapping mTPL=3 must tighten CPU QoS ceilings and appear in power_status. */
+static void pmp_test_mtpl_trapping_and_status(struct kunit *test)
+{
+	struct cpufreq_policy *p_cluster = pmp_test_cluster(test, 0);
+	struct cpufreq_policy *e_cluster = pmp_test_cluster(test, 1);
+	const u32 light[3] = { 1000, 500, 500 };
+	char *buf;
+	u64 now = ktime_get_ns();
+
+	buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	KUNIT_EXPECT_GT(test, apple_pmp_power_status(buf, NULL), 0);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(buf, "mtpl=-1"));
+
+	pmp_thermal.cooling.hard = false;
+	pmp_thermal.cooling.level = 0;
+	pmp_thermal.guard_level = 0;
+	pmp_thermal.power.initialized = true;
+	pmp_thermal.power.good = 2;
+	pmp_thermal.power.fault = false;
+	pmp_thermal.power.filtered_mc = 70000;
+	pmp_thermal.power.tune_ns = now;
+	pmp_thermal.power.last_ns = now;
+	memset(pmp_thermal.power.level, 0, sizeof(pmp_thermal.power.level));
+	KUNIT_EXPECT_EQ(test, apple_pmp_guard(0), 0);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(p_cluster), PMP_TEST_MAX_KHZ);
+	KUNIT_EXPECT_EQ(test, pmp_test_max(e_cluster), PMP_TEST_MAX_KHZ);
+
+	pmp_thermal.power.last_ns = 0;
+	apple_pmp_power_sample_pressure(&pmp_thermal.power, now, light, 70000,
+					APPLE_PMP_PRESSURE_TRAPPING, 0);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.level[0],
+			(unsigned int)APPLE_PMP_PRESSURE_TRAP_LEVEL);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.power.level[1],
+			(unsigned int)APPLE_PMP_PRESSURE_TRAP_LEVEL);
+	KUNIT_EXPECT_EQ(test, apple_pmp_guard(0), 0);
+	KUNIT_EXPECT_LT(test, pmp_test_max(p_cluster), PMP_TEST_MAX_KHZ);
+	KUNIT_EXPECT_LT(test, pmp_test_max(e_cluster), PMP_TEST_MAX_KHZ);
+	KUNIT_EXPECT_GT(test, pmp_test_max(p_cluster), PMP_TEST_MIN_KHZ);
+	KUNIT_EXPECT_GT(test, apple_pmp_power_status(buf, NULL), 0);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(buf, "mtpl=3"));
+}
+
 static struct kunit_case pmp_test_cases[] = {
 	KUNIT_CASE(pmp_test_zero_status),
 	KUNIT_CASE(pmp_test_policy_removed),
@@ -370,6 +414,7 @@ static struct kunit_case pmp_test_cases[] = {
 	KUNIT_CASE(pmp_test_hotplug_busy),
 	KUNIT_CASE(pmp_test_fanless_lower_limits),
 	KUNIT_CASE(pmp_test_smc_thermal_sleep_cuts_power),
+	KUNIT_CASE(pmp_test_mtpl_trapping_and_status),
 	{}
 };
 

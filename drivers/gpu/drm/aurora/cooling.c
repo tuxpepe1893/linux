@@ -250,6 +250,21 @@ static void aurora_zone_poll_fn(struct work_struct *work)
 }
 #endif
 
+static bool aurora_cooling_board_fanless(void)
+{
+	bool have_hwmon = false;
+
+	for_each_compatible_node_scoped(hwmon, NULL, "apple,smc-hwmon") {
+		if (!of_device_is_available(hwmon))
+			continue;
+		have_hwmon = true;
+		for_each_available_child_of_node_scoped(hwmon, child)
+			if (of_property_present(child, "apple,fan-maximum"))
+				return false;
+	}
+	return have_hwmon;
+}
+
 int aurora_cooling_register(struct device *dev, struct aurora_cooling **out)
 {
 	struct aurora_cooling *cooling;
@@ -265,7 +280,8 @@ int aurora_cooling_register(struct device *dev, struct aurora_cooling **out)
 	if (!cooling)
 		return -ENOMEM;
 
-	apple_pmp_cooling_init(&cooling->policy);
+	apple_pmp_cooling_init_limits(&cooling->policy,
+				      apple_pmp_cooling_limits_for(aurora_cooling_board_fanless()));
 	spin_lock_init(&cooling->zone_lock);
 	cooling->zone_err = -ENODATA;
 

@@ -13,6 +13,35 @@
 #define APPLE_PMP_BURST_MW 20000
 #define APPLE_PMP_POWER_STALE_NS 3000000000ULL
 #define APPLE_PMP_SUSTAINABLE_MIN_MW 4000
+#define APPLE_PMP_SUSTAINABLE_DEFAULT_MW 8000
+#define APPLE_PMP_SUSTAINABLE_MAX_MW 16000
+/*
+ * Gate die-driven sustainable_mw cuts until measured rail draw converges near
+ * the active sustained budget, preventing post-burst integrator windup while
+ * step-wise throttling is still bringing 14-20 W bursts down to PL1.
+ */
+#define APPLE_PMP_CONVERGE_MARGIN_MW 1500
+/*
+ * Step down every 500 ms poll (450 ms guard for timer jitter) when measured
+ * rail power exceeds the active budget by more than this margin; moderate
+ * corrections and all releases stay at 1000 ms.
+ */
+#define APPLE_PMP_FAST_STEP_EXCESS_MW 2000
+#define APPLE_PMP_STEP_NS 1000000000ULL
+#define APPLE_PMP_FAST_STEP_NS 450000000ULL
+/*
+ * SMC thermal pressure levels (mTPL): 0 nominal, 1 moderate, 2 heavy,
+ * 3 trapping, 4 sleeping. Negative values mean pressure telemetry is absent.
+ */
+#define APPLE_PMP_PRESSURE_NONE -1
+#define APPLE_PMP_PRESSURE_NOMINAL 0
+#define APPLE_PMP_PRESSURE_MODERATE 1
+#define APPLE_PMP_PRESSURE_HEAVY 2
+#define APPLE_PMP_PRESSURE_TRAPPING 3
+#define APPLE_PMP_PRESSURE_SLEEPING 4
+#define APPLE_PMP_PRESSURE_MOD_BURST_MW 12000
+#define APPLE_PMP_PRESSURE_HEAVY_MW 6000
+#define APPLE_PMP_PRESSURE_TRAP_LEVEL 6
 /*
  * Hold all active CPU/GPU domains at full power cut for 30 s after the last
  * SMC thermal-pressure sleep demand so chassis/skin heat can fall before
@@ -26,6 +55,7 @@ struct apple_pmp_power_policy {
 	unsigned long long smc_pressure_until_ns;
 	long long credit_mj;
 	int sustainable_mw, allowed_mw, total_mw, filtered_mc;
+	int thermal_pressure;
 	unsigned int level[3], next_release, good;
 	unsigned int active, smc_pressure_events;
 	bool initialized, fault, unbudgeted;
@@ -56,7 +86,9 @@ static inline bool apple_pmp_power_decode(unsigned int bits, unsigned int *mw)
 static inline void apple_pmp_power_init(struct apple_pmp_power_policy *s)
 {
 	*s = (struct apple_pmp_power_policy) {
-		.sustainable_mw = 8000, .allowed_mw = 8000,
+		.sustainable_mw = APPLE_PMP_SUSTAINABLE_DEFAULT_MW,
+		.allowed_mw = APPLE_PMP_SUSTAINABLE_DEFAULT_MW,
+		.thermal_pressure = APPLE_PMP_PRESSURE_NONE,
 		.level = {8, 8, 8}, .fault = true,
 		.active = 7,
 	};
@@ -95,6 +127,7 @@ static inline void apple_pmp_power_fail(struct apple_pmp_power_policy *s)
 {
 	for (unsigned int i = 0; i < 3; i++)
 		s->level[i] = s->active & (1U << i) ? 8 : 0;
+	s->thermal_pressure = APPLE_PMP_PRESSURE_NONE;
 	s->fault = true;
 	s->good = 0;
 }
@@ -105,8 +138,8 @@ static inline void apple_pmp_power_fail(struct apple_pmp_power_policy *s)
  * budget to its floor, and hold until APPLE_PMP_SMC_PRESSURE_HOLD_NS elapses
  * after the latest SMC demand.
  */
-static inline void apple_pmp_power_smc_pressure(struct apple_pmp_power_policy *s,
-						unsigned long long now)
+static inline void apple_pmp_power_smc_pressure_clamp(struct apple_pmp_power_policy *s,
+						      unsigned long long now)
 {
 	for (unsigned int i = 0; i < 3; i++)
 		s->level[i] = s->active & (1U << i) ? 8 : 0;
@@ -116,8 +149,14 @@ static inline void apple_pmp_power_smc_pressure(struct apple_pmp_power_policy *s
 		s->allowed_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
 	}
 	s->smc_pressure_until_ns = now + APPLE_PMP_SMC_PRESSURE_HOLD_NS;
-	s->smc_pressure_events++;
 	s->change_ns = now;
+}
+
+static inline void apple_pmp_power_smc_pressure(struct apple_pmp_power_policy *s,
+						unsigned long long now)
+{
+	apple_pmp_power_smc_pressure_clamp(s, now);
+	s->smc_pressure_events++;
 }
 
 static inline bool apple_pmp_power_smc_pressure_active(const struct apple_pmp_power_policy *s,
@@ -152,17 +191,19 @@ static inline void apple_pmp_power_resume(struct apple_pmp_power_policy *s,
 		s->smc_pressure_until_ns += paused;
 }
 
-/* Release the largest weighted restriction, round-robin on ties. */
-static inline void apple_pmp_power_release(struct apple_pmp_power_policy *s,
-					   unsigned long long now,
-					   const unsigned int weight[3])
+/* Release the largest weighted restriction above min_level, round-robin on ties. */
+static inline void apple_pmp_power_release_min(struct apple_pmp_power_policy *s,
+					       unsigned long long now,
+					       const unsigned int weight[3],
+					       unsigned int min_level)
 {
 	unsigned int i, chosen = 3;
 
 	for (i = 0; i < 3; i++) {
 		unsigned int candidate = (s->next_release + i) % 3;
 
-		if ((s->active & (1U << candidate)) && s->level[candidate] &&
+		if ((s->active & (1U << candidate)) &&
+		    s->level[candidate] > min_level &&
 		    (chosen == 3 ||
 		    s->level[candidate] * weight[candidate] >
 		    s->level[chosen] * weight[chosen]))
@@ -173,6 +214,14 @@ static inline void apple_pmp_power_release(struct apple_pmp_power_policy *s,
 		s->next_release = (chosen + 1) % 3;
 	}
 	s->change_ns = now;
+}
+
+/* Release the largest weighted restriction, round-robin on ties. */
+static inline void apple_pmp_power_release(struct apple_pmp_power_policy *s,
+					   unsigned long long now,
+					   const unsigned int weight[3])
+{
+	apple_pmp_power_release_min(s, now, weight, 0);
 }
 
 /* Time since the SMC last answered a rail read. A zero CPU rail read is an
@@ -243,19 +292,30 @@ static inline bool apple_pmp_power_missing(struct apple_pmp_power_policy *s,
 	return false;
 }
 
-static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
-		unsigned long long now, const unsigned int mw[3], int mc, int error)
+static inline void
+apple_pmp_power_sample_pressure(struct apple_pmp_power_policy *s,
+				unsigned long long now,
+				const unsigned int mw[3], int mc,
+				int pressure, int error)
 {
 	unsigned long long dt = s->last_ns ? now - s->last_ns : 0;
 	unsigned long long ms = dt / 1000000ULL;
-	/* Prefer graphics throughput when all domains contend. These are policy
-	 * weights, not watt estimates/reservations: idle GPU capacity remains
-	 * available to CPUs. Equal P/E weights, 4x GPU weight, round-robin ties.
+	/* Prefer graphics responsiveness when all domains contend, without
+	 * starving P-cores under heavy CPU+GPU load. These are policy weights,
+	 * not watt estimates/reservations: idle GPU capacity remains available
+	 * to CPUs. Equal P/E weights, 2x GPU weight, round-robin ties.
 	 */
-	static const unsigned int weight[3] = {1, 1, 4};
-	unsigned int i, chosen = 3;
+	static const unsigned int weight[3] = {1, 1, 2};
+	unsigned int i, chosen = 3, min_level = 0;
+	int target_mc = 85000;
+	int sust_max_mw = APPLE_PMP_SUSTAINABLE_MAX_MW;
+	int burst_mw = APPLE_PMP_BURST_MW;
+	int prev_pressure;
+	long long burst_headroom;
 	bool gap = apple_pmp_power_since(s, now) > 2000000000ULL;
 
+	if (pressure < 0)
+		pressure = APPLE_PMP_PRESSURE_NONE;
 	if (error || gap) {
 		apple_pmp_power_fail(s);
 		s->last_ns = now;
@@ -273,7 +333,9 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 			s->total_mw += mw[i];
 	if (!s->initialized) {
 		s->initialized = true;
-		s->credit_mj = mc < 75000 && !s->unbudgeted ? APPLE_PMP_BURST_MJ : 0;
+		s->credit_mj = mc < 75000 && !s->unbudgeted &&
+			       pressure < APPLE_PMP_PRESSURE_MODERATE ?
+			       APPLE_PMP_BURST_MJ : 0;
 		s->filtered_mc = mc;
 		s->tune_ns = now;
 	}
@@ -283,6 +345,21 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 		return;
 	s->fault = false;
 	s->filtered_mc += (mc - s->filtered_mc) * (long long)ms / (long long)(5000 + ms);
+	prev_pressure = s->thermal_pressure;
+	s->thermal_pressure = pressure;
+	/*
+	 * SMC sleeping thermal pressure (mTPL >= 4) forces immediate minimum
+	 * power on both fanless and fan-cooled boards, matching the RTKit
+	 * thermal-sleep notifier without double-counting repeated ticks.
+	 */
+	if (pressure >= APPLE_PMP_PRESSURE_SLEEPING) {
+		if (prev_pressure < APPLE_PMP_PRESSURE_SLEEPING &&
+		    !apple_pmp_power_smc_pressure_active(s, now))
+			apple_pmp_power_smc_pressure(s, now);
+		else
+			apple_pmp_power_smc_pressure_clamp(s, now);
+		return;
+	}
 	if (apple_pmp_power_smc_pressure_active(s, now)) {
 		for (i = 0; i < 3; i++)
 			s->level[i] = s->active & (1U << i) ? 8 : 0;
@@ -297,44 +374,104 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 	s->smc_pressure_until_ns = 0;
 	if (s->unbudgeted) {
 		/* Release one step per second; nothing restricts again. */
-		if (now - s->change_ns >= 1000000000ULL)
+		if (now >= s->change_ns && now - s->change_ns >= APPLE_PMP_STEP_NS)
 			apple_pmp_power_release(s, now, weight);
 		return;
 	}
-	if (s->total_mw > s->sustainable_mw)
+	/*
+	 * Shape the fanless power envelope using live SMC chassis pressure
+	 * (mTPL): nominal pressure permits a 90 C die target; moderate stops
+	 * credit refill and trims burst/sustained headroom; heavy drains burst
+	 * credit and ramps power toward the floor; trapping enforces a floor
+	 * restriction immediately to shed heat before sleeping pressure.
+	 */
+	if (pressure == APPLE_PMP_PRESSURE_NOMINAL) {
+		target_mc = 90000;
+	} else if (pressure == APPLE_PMP_PRESSURE_MODERATE) {
+		target_mc = 85000;
+		sust_max_mw = APPLE_PMP_SUSTAINABLE_DEFAULT_MW;
+		burst_mw = APPLE_PMP_PRESSURE_MOD_BURST_MW;
+	} else if (pressure == APPLE_PMP_PRESSURE_HEAVY) {
+		target_mc = 80000;
+		sust_max_mw = APPLE_PMP_PRESSURE_HEAVY_MW;
+		burst_mw = APPLE_PMP_PRESSURE_HEAVY_MW;
+	} else if (pressure >= APPLE_PMP_PRESSURE_TRAPPING) {
+		target_mc = 75000;
+		sust_max_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+		burst_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+		min_level = APPLE_PMP_PRESSURE_TRAP_LEVEL;
+	}
+	if (s->sustainable_mw > sust_max_mw)
+		s->sustainable_mw = sust_max_mw;
+	if (pressure >= APPLE_PMP_PRESSURE_HEAVY)
+		s->credit_mj = 0;
+	else if (s->total_mw > s->sustainable_mw)
 		s->credit_mj -= (s->total_mw - s->sustainable_mw) * (long long)ms / 1000;
-	else if (mc < 75000)
+	else if (mc < 75000 && pressure < APPLE_PMP_PRESSURE_MODERATE)
 		s->credit_mj += (s->sustainable_mw - s->total_mw) * (long long)ms / 1000;
 	if (s->credit_mj < 0)
 		s->credit_mj = 0;
 	if (s->credit_mj > APPLE_PMP_BURST_MJ)
 		s->credit_mj = APPLE_PMP_BURST_MJ;
-	/* Do not infer sustainable watts from a permitted short hot burst.
-	 * Once its energy is spent, regulate toward 85 C with a 3 C deadband.
+	/* Do not infer sustainable watts from a permitted short hot burst or
+	 * while step-wise throttling is still bringing burst power down to PL1.
+	 * Once burst energy is spent and rail draw converges near the current
+	 * sustained budget, regulate toward target_mc with a 3 C deadband.
+	 * Cool idle or light load recovers a depressed budget toward baseline
+	 * only when SMC pressure is nominal or unavailable.
 	 */
-	if (now - s->tune_ns >= 2000000000ULL) {
+	if (now >= s->tune_ns && now - s->tune_ns >= 2000000000ULL) {
 		s->tune_ns = now;
-		if (!s->credit_mj) {
-			if (s->filtered_mc > 88000)
-				s->sustainable_mw -= (s->filtered_mc - 85000) / 20;
-			else if (s->filtered_mc < 82000 &&
-				 (s->level[0] || s->level[1] || s->level[2]))
-				s->sustainable_mw += 125;
-			if (s->sustainable_mw < 4000)
-				s->sustainable_mw = 4000;
-			if (s->sustainable_mw > 16000)
-				s->sustainable_mw = 16000;
+		if (pressure >= APPLE_PMP_PRESSURE_HEAVY) {
+			s->sustainable_mw -= 250;
+		} else if (!s->credit_mj && s->filtered_mc > target_mc + 3000 &&
+			   s->total_mw <= s->sustainable_mw +
+			   APPLE_PMP_CONVERGE_MARGIN_MW) {
+			s->sustainable_mw -= (s->filtered_mc - target_mc) / 20;
+		} else if (pressure < APPLE_PMP_PRESSURE_MODERATE &&
+			   s->filtered_mc < 75000 &&
+			   s->sustainable_mw < APPLE_PMP_SUSTAINABLE_DEFAULT_MW) {
+			s->sustainable_mw += 250;
+			if (s->sustainable_mw > APPLE_PMP_SUSTAINABLE_DEFAULT_MW)
+				s->sustainable_mw = APPLE_PMP_SUSTAINABLE_DEFAULT_MW;
+		} else if (!s->credit_mj && s->filtered_mc < target_mc - 3000 &&
+			   (s->level[0] || s->level[1] || s->level[2])) {
+			s->sustainable_mw += 125;
 		}
+		if (s->sustainable_mw < APPLE_PMP_SUSTAINABLE_MIN_MW)
+			s->sustainable_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+		if (s->sustainable_mw > sust_max_mw)
+			s->sustainable_mw = sust_max_mw;
 	}
 	/* Spend at most the remaining energy in the next one-second window.
 	 * This tapers the final burst instead of overspending a tiny last credit.
 	 */
+	burst_headroom = burst_mw > s->sustainable_mw ?
+		burst_mw - s->sustainable_mw : 0;
 	s->allowed_mw = s->sustainable_mw +
-		(s->credit_mj < APPLE_PMP_BURST_MW - s->sustainable_mw ?
-		 s->credit_mj : APPLE_PMP_BURST_MW - s->sustainable_mw);
-	if (now - s->change_ns < 1000000000ULL)
-		return;
+		(s->credit_mj < burst_headroom ? s->credit_mj : burst_headroom);
+	if (min_level) {
+		bool raised = false;
+
+		for (i = 0; i < 3; i++) {
+			if ((s->active & (1U << i)) && s->level[i] < min_level) {
+				s->level[i] = min_level;
+				raised = true;
+			}
+		}
+		if (raised) {
+			s->change_ns = now;
+			return;
+		}
+	}
 	if (s->total_mw > s->allowed_mw + 500) {
+		unsigned long long step_ns = (s->total_mw > s->allowed_mw +
+			APPLE_PMP_FAST_STEP_EXCESS_MW ||
+			pressure >= APPLE_PMP_PRESSURE_HEAVY) ?
+			APPLE_PMP_FAST_STEP_NS : APPLE_PMP_STEP_NS;
+
+		if (now < s->change_ns || now - s->change_ns < step_ns)
+			return;
 		/* Restrict the largest weight-normalized measured consumer that can yield.
 		 * An idle CPU does not reserve watts that the GPU could use (or vice versa).
 		 */
@@ -346,12 +483,22 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 			s->level[chosen]++;
 		s->change_ns = now;
 	} else if (s->total_mw < s->allowed_mw - 1000) {
+		if (now < s->change_ns || now - s->change_ns < APPLE_PMP_STEP_NS)
+			return;
 		/* Release the largest weighted restriction, round-robin on ties.
 		 * This restores graphics headroom before spending it on CPU stress.
 		 * Fault recovery still restores only one step per elapsed interval.
 		 */
-		apple_pmp_power_release(s, now, weight);
+		apple_pmp_power_release_min(s, now, weight, min_level);
 	}
+}
+
+static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
+					  unsigned long long now,
+					  const unsigned int mw[3],
+					  int mc, int error)
+{
+	apple_pmp_power_sample_pressure(s, now, mw, mc, APPLE_PMP_PRESSURE_NONE, error);
 }
 
 /* Atomic publication contains the sample time and restriction together.
