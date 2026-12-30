@@ -390,6 +390,21 @@ static void asahi_g16_zone_poll_fn(struct work_struct *work)
 			   msecs_to_jiffies(delay_ms));
 }
 
+static bool asahi_g16_board_fanless(void)
+{
+	bool have_hwmon = false;
+
+	for_each_compatible_node_scoped(hwmon, NULL, "apple,smc-hwmon") {
+		if (!of_device_is_available(hwmon))
+			continue;
+		have_hwmon = true;
+		for_each_available_child_of_node_scoped(hwmon, child)
+			if (of_property_present(child, "apple,fan-maximum"))
+				return false;
+	}
+	return have_hwmon;
+}
+
 struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 {
 	struct asahi_g16_cooling *cooling;
@@ -398,7 +413,8 @@ struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 	cooling = kzalloc_obj(*cooling);
 	if (!cooling)
 		return ERR_PTR(-ENOMEM);
-	apple_pmp_cooling_init(&cooling->policy);
+	apple_pmp_cooling_init_limits(&cooling->policy,
+				      apple_pmp_cooling_limits_for(asahi_g16_board_fanless()));
 	spin_lock_init(&cooling->zone_lock);
 	spin_lock_init(&cooling->sample_lock);
 	INIT_DELAYED_WORK(&cooling->zone_poll, asahi_g16_zone_poll_fn);
