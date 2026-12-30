@@ -125,6 +125,12 @@ struct apple_smc {
 	bool ap_notified;
 	/* Told of a coming sleep, and not yet of its end. */
 	bool sleep_warned;
+	bool managed_warned;
+	bool managed_cio_used;
+	/* Told over the ordinary lane that the AP sleeps: an event now has to end the sleep. */
+	bool sleep_told;
+	/* Notifications taken out of the outbox. */
+	atomic_t notifications;
 	const struct apple_sleep_smc_policy *sleep_policy;
 	u64 sleep_warn_ack;
 	u64 sleep_pmvc_at;
@@ -192,6 +198,11 @@ struct apple_smc {
 	struct apple_rtkit_shmem shmem;
 
 	unsigned int msg_id;
+	/*
+	 * The last command timed out and still owns the shared buffer, until the reply to it or to
+	 * a later one: the SMC works through them in order. Protected by @mutex.
+	 */
+	bool reply_late;
 
 	bool atomic_mode;
 	bool atomic_pending;
