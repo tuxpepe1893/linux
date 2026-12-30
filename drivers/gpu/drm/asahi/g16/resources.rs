@@ -2834,7 +2834,7 @@ impl Cache {
         let can_shrink_compute_uma = ready
             .compute_uma
             .as_deref()
-            .is_some_and(SharedComputeUmaInner::uma_can_shrink);
+            .is_some_and(|u| u.uma_can_shrink());
         if has_compute_ext || can_shrink_compute_uma {
             let since = self.compute_idle_since_ns.load(Ordering::Acquire);
             if since != 0
