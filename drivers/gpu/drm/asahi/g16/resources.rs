@@ -267,6 +267,9 @@ pub(crate) struct SharedComputeUmaInner {
     pub(crate) submitted: AtomicU64,
     /// Commands published and not yet cleanly retired (changed under the device lock).
     outstanding: AtomicU32,
+    /// Detachable `6 x 4 MiB` compute UMA pieces above the permanent 8 MiB base (`None` on
+    /// larger non-32 MiB pools such as T6031).
+    uma: Option<Arc<UmaPoolState>>,
     _objects: Objects,
     _bind: mmu::VmBind,
     _live: Arc<super::vm::LiveToken>,
@@ -298,15 +301,29 @@ impl SharedComputeUma {
         let counter = super::graph::alloc(&mut fw, 8, super::object::Class::Fw, None, 0, false)?;
         let uma_lease = super::object::FwLease::new(fw)?;
         let mut objects = factory.objects(vm);
+        let pool_va = placement.pool(va_idx);
+        let shrinkable = seeds == super::pools::uma_shrink::FULL_PAGES;
+        let base_bytes = if shrinkable {
+            super::pools::uma_shrink::BASE_BYTES
+        } else {
+            placement.pool_bytes()
+        };
         let pool = objects.alloc(super::object::Request {
-            size: placement.pool_bytes(),
+            size: base_bytes,
             class: sh,
             placement: super::object::Placement::Anywhere,
             offset: 0,
-            client: Some((placement.pool(va_idx), super::hw::pte::LEAF_NC)),
+            client: Some((pool_va, super::hw::pte::LEAF_NC)),
             lower: None,
             cpu: false,
         })?;
+        let uma = if shrinkable {
+            let pieces =
+                super::pools::Allocator::alloc_full_detachable_pieces(factory, vm, pool_va)?;
+            Some(UmaPoolState::new(pool_va, pieces)?)
+        } else {
+            None
+        };
         let pool_state = super::graph::alloc(
             &mut objects,
             placement.freelist_bytes(),
@@ -341,6 +358,7 @@ impl SharedComputeUma {
                 seeds,
                 submitted: AtomicU64::new(0),
                 outstanding: AtomicU32::new(0),
+                uma,
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
@@ -998,6 +1016,104 @@ impl SharedComputeUmaInner {
         self.outstanding.store(left, Ordering::Release);
     }
 
+    /// True while this shared compute UMA pool is shrinkable and currently backed at 32 MiB.
+    pub(crate) fn uma_can_shrink(&self) -> bool {
+        self.uma
+            .as_deref()
+            .is_some_and(|u| u.backed.load(Ordering::Acquire) == super::pools::uma_shrink::FULL_PAGES)
+    }
+
+    /// True while this shared compute UMA pool is shrunk to its 8 MiB permanent base.
+    pub(crate) fn uma_is_shrunk(&self) -> bool {
+        self.uma
+            .as_deref()
+            .is_some_and(|u| u.backed.load(Ordering::Acquire) != super::pools::uma_shrink::FULL_PAGES)
+    }
+
+    /// Shrinks a quiescent shared compute UMA pool from 32 MiB down to 8 MiB after
+    /// `with_detached` verifies firmware quiescence under `Shared::state` and clears
+    /// `uma_live[slot]`. Detached 4 MiB pieces drop outside both locks.
+    #[inline(never)]
+    pub(crate) fn shrink_idle<G>(&self, with_detached: G) -> bool
+    where
+        G: FnOnce(&mut dyn FnMut() -> bool) -> bool,
+    {
+        let Some(uma) = self.uma.as_deref() else {
+            return false;
+        };
+        if uma.backed.load(Ordering::Acquire) != super::pools::uma_shrink::FULL_PAGES {
+            return false;
+        }
+        let mut detached: UmaPieces = [const { None }; super::pools::uma_shrink::DETACH_PIECES];
+        let mut freed_pieces = 0u64;
+        let shrunk = with_detached(&mut || {
+            let mut pieces = uma.pieces.lock();
+            if self.outstanding() != 0
+                || uma.backed.load(Ordering::Acquire) != super::pools::uma_shrink::FULL_PAGES
+            {
+                return false;
+            }
+            uma.backed
+                .store(super::pools::uma_shrink::BASE_PAGES, Ordering::Release);
+            for (dst, src) in detached.iter_mut().zip(pieces.iter_mut()) {
+                if let Some(piece) = src.take() {
+                    *dst = Some(piece);
+                    freed_pieces += 1;
+                }
+            }
+            true
+        });
+        drop(detached);
+        if shrunk {
+            super::pools::UMA_SHRINK
+                .shrunk
+                .fetch_add(1, Ordering::Relaxed);
+            super::pools::UMA_SHRINK
+                .detached
+                .fetch_add(freed_pieces, Ordering::Relaxed);
+        }
+        shrunk
+    }
+
+    /// Restores a shrunk shared compute UMA pool to its full 32 MiB and reseeds its freelist
+    /// before accepting new compute work. Caller holds `Cache::ready`.
+    #[inline(never)]
+    pub(crate) fn regrow(&self, factory: &Factory, vm: &mmu::Vm) -> Result {
+        let Some(uma) = self.uma.as_deref().filter(|_| self.uma_is_shrunk()) else {
+            return Ok(());
+        };
+        let mut fresh =
+            super::pools::Allocator::alloc_full_detachable_pieces(factory, vm, uma.pool_va)?;
+        let res = (|| -> Result {
+            let mut pieces = uma.pieces.lock();
+            if self.outstanding() != 0 {
+                return Err(EBUSY);
+            }
+            super::slots::reseed_uma_pool(
+                &self.pool_state,
+                &self.page_list,
+                uma.pool_va,
+                self.seeds,
+            )?;
+            for (dst, src) in pieces.iter_mut().zip(fresh.iter_mut()) {
+                *dst = src.take();
+            }
+            uma.backed
+                .store(super::pools::uma_shrink::FULL_PAGES, Ordering::Release);
+            Ok(())
+        })();
+        drop(fresh);
+        res?;
+        super::pools::UMA_SHRINK
+            .regrown
+            .fetch_add(1, Ordering::Relaxed);
+        super::pools::UMA_SHRINK.readded.fetch_add(
+            super::pools::uma_shrink::DETACH_PIECES as u64,
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
     /// Initialises slot record `rec` for this manager, which has no command in flight: the
     /// manager image with the allocator cursors at their seed and COMPLETED at the host's
     /// submission count, so the firmware's next completion lines up with the next submission.
@@ -1214,15 +1330,15 @@ impl ComputeUnitSet {
 pub(crate) const BASE_RENDER_SLOTS: usize = super::hw::sizes::BASE_RENDER_SLOTS;
 /// Demand-grown extension render pass slot tiers (`BASE_RENDER_SLOTS..hw::sizes::RENDER_SLOTS`).
 ///
-/// Each extension `PassSlot` backs 3.44 MiB (2 MiB TPC + 1 MiB tilemap + 448 KiB metadata and
+/// Each extension `PassSlot` backs 1.94 MiB (1 MiB TPC + 512 KiB tilemap + 448 KiB metadata and
 /// scratch; its work images, microsequences and barriers are the device-lifetime [`RenderCmds`]
 /// of its index). Growing in four bounded chunks keeps compositor and shallow desktop VMs on
-/// Tier 0 (~20.6 MiB), keeps 20-31 pass workloads on Tier 2 without paying for 48 slots, and
+/// Tier 0 (~11.6 MiB), keeps 20-31 pass workloads on Tier 2 without paying for 48 slots, and
 /// keeps every tier's client-object batch well below `MAX_CLIENT` (512):
-/// - Tier 0 (`2..8`, 6 slots, +20.63 MiB / 20.63 MiB cum): compositors, 2-6 pass frames.
-/// - Tier 1 (`8..18`, 10 slots, +34.38 MiB / 55.00 MiB cum): moderate multi-pass bursts.
-/// - Tier 2 (`18..32`, 14 slots, +48.13 MiB / 103.13 MiB cum): 20-31 pass pipelined frames.
-/// - Tier 3 (`32..RENDER_SLOTS`, 16 slots, +55.00 MiB / 158.13 MiB cum at 48 slots): deep
+/// - Tier 0 (`2..8`, 6 slots, +11.63 MiB / 11.63 MiB cum): compositors, 2-6 pass frames.
+/// - Tier 1 (`8..18`, 10 slots, +19.38 MiB / 31.00 MiB cum): moderate multi-pass bursts.
+/// - Tier 2 (`18..32`, 14 slots, +27.13 MiB / 58.13 MiB cum): 20-31 pass pipelined frames.
+/// - Tier 3 (`32..RENDER_SLOTS`, 16 slots, +31.00 MiB / 89.13 MiB cum at 48 slots): deep
 ///   multi-pass bursts (160 client mappings <= `MAX_CLIENT`).
 pub(crate) const EXT_RENDER_TIERS: [(usize, usize); 4] = [
     (BASE_RENDER_SLOTS, 8),
@@ -1230,9 +1346,13 @@ pub(crate) const EXT_RENDER_TIERS: [(usize, usize); 4] = [
     (18, 32),
     (32, super::hw::sizes::RENDER_SLOTS),
 ];
-/// How many of [`EXT_RENDER_TIERS`] an idle VM keeps: without them, the frames it renders while a
-/// worker backs the rest again ([`Cache::grow_ext`]) barely overlap.
-const IDLE_RENDER_TIERS: usize = 1;
+/// How many of [`EXT_RENDER_TIERS`] an idle VM keeps: zero so idle VMs release all extension
+/// tiers back to the kernel and regrow asynchronously via [`Cache::grow_ext`] if they resume
+/// sustained bursting.
+const IDLE_RENDER_TIERS: usize = 0;
+/// Sustained depth-1 single-pass render duration (ns) after which an active VM sheds excess
+/// Tier 1..3 pass slots and PB heap extensions accumulated during an earlier transient burst.
+const LOW_DEPTH_DECAY_NS: u64 = 10_000_000_000;
 const _: () = assert!(EXT_RENDER_TIERS[0].0 == BASE_RENDER_SLOTS);
 const _: () = assert!(EXT_RENDER_TIERS[0].1 == EXT_RENDER_TIERS[1].0);
 const _: () = assert!(EXT_RENDER_TIERS[1].1 == EXT_RENDER_TIERS[2].0);
@@ -1241,15 +1361,19 @@ const _: () = assert!(EXT_RENDER_TIERS[3].1 == super::hw::sizes::RENDER_SLOTS);
 const BASE_PB_SLOTS: usize = super::hw::sizes::BASE_PB_SLOTS;
 const EXT_PB_SLOTS: usize = super::hw::sizes::EXT_PB_SLOTS;
 /// Demand-grown contiguous PB heap extensions within the 256 MiB
-/// [`super::hw::client::PB_HEAP_SIZE`] window so steady 60/120 Hz single-pass clients stay on
-/// the 64 MiB base heap while multi-pass and heavy 3D workloads expand to 128 MiB (Tier 0) and
-/// 256 MiB (Tier 1) without TVB partial-render spills.
-pub(crate) const PB_HEAP_EXT_TIERS: [(u32, u32); 2] =
-    [(512, 1024), (1024, super::fw::buffer::MAX_BLOCKS)];
+/// [`super::hw::client::PB_HEAP_SIZE`] window so steady desktop and single-pass clients stay on
+/// the 16 MiB base heap while multi-pass and heavy 3D workloads expand to 64 MiB (Tier 0),
+/// 128 MiB (Tier 1), and 256 MiB (Tier 2) without TVB partial-render spills.
+pub(crate) const PB_HEAP_EXT_TIERS: [(u32, u32); 3] = [
+    (128, 512),
+    (512, 1024),
+    (1024, super::fw::buffer::MAX_BLOCKS),
+];
 const _: () = assert!(PB_HEAP_EXT_TIERS[0].1 == PB_HEAP_EXT_TIERS[1].0);
-const _: () = assert!(PB_HEAP_EXT_TIERS[1].1 == super::fw::buffer::MAX_BLOCKS);
+const _: () = assert!(PB_HEAP_EXT_TIERS[1].1 == PB_HEAP_EXT_TIERS[2].0);
+const _: () = assert!(PB_HEAP_EXT_TIERS[2].1 == super::fw::buffer::MAX_BLOCKS);
 const _: () = assert!(
-    (PB_HEAP_EXT_TIERS[1].1 as u64) * super::fw::buffer::BLOCK_BYTES
+    (PB_HEAP_EXT_TIERS[2].1 as u64) * super::fw::buffer::BLOCK_BYTES
         <= super::hw::client::PB_HEAP_SIZE
 );
 /// Single-submission render command count that expands Tier 0 extension slots immediately:
@@ -1261,8 +1385,8 @@ const OPTIONAL_EXT_MEM_RESERVE_MIN: u64 = 512 * 1024 * 1024;
 /// Minimum private `FW_ALLOC` VA headroom (bytes) kept clear of best-effort render and PB heap
 /// extensions so new VMs and recovery PB slots do not exhaust the firmware aperture.
 const OPTIONAL_EXT_FW_VA_RESERVE: u64 = 512 * 1024 * 1024;
-/// Mapped backing bytes of one extension [`PassSlot`] (`k >= BASE_RENDER_SLOTS`): 2 MiB TPC,
-/// 1 MiB tilemap, and 448 KiB of page-aligned metadata and scratch objects.
+/// Mapped backing bytes of one extension [`PassSlot`] (`k >= BASE_RENDER_SLOTS`): 1 MiB TPC,
+/// 512 KiB tilemap, and 448 KiB of page-aligned metadata and scratch objects.
 const EXT_PASS_SLOT_BYTES: u64 = super::hw::client::TPC_SLOT_SIZE
     + super::hw::client::TILEMAP_SLOT_SIZE
     + 0x20000
@@ -1276,7 +1400,7 @@ const EXT_PASS_SLOT_BYTES: u64 = super::hw::client::TPC_SLOT_SIZE
     + 2 * super::hw::PAGE;
 /// `FW_ALLOC` VA span of one extension [`PassSlot`]: its 14 mapped objects plus a guard page each.
 const EXT_PASS_SLOT_FW_VA_BYTES: u64 = EXT_PASS_SLOT_BYTES + 14 * super::hw::PAGE;
-const _: () = assert!(EXT_PASS_SLOT_BYTES == 3_604_480);
+const _: () = assert!(EXT_PASS_SLOT_BYTES == 2_031_616);
 
 /// Device-wide hints read locklessly in `SUBMIT` to size per-VM extension backing.
 #[derive(Copy, Clone)]
@@ -1302,6 +1426,10 @@ pub(crate) struct PrepareHints<'a> {
     pub(crate) active_render_vms: &'a Arc<AtomicU32>,
     /// Pages of a new shared compute UMA pool ([`super::hw::Config::compute_seeds`]).
     pub(crate) compute_seeds: u32,
+    /// GPU cluster count for render geometry capacity checks.
+    pub(crate) num_clusters: u32,
+    /// GPU architecture generation for render geometry capacity checks.
+    pub(crate) gpu_generation: u32,
 }
 
 /// Live-VM occupancy lease on one hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
@@ -1659,18 +1787,22 @@ fn optional_ext_admitted(
 
 /// Whether a VM should expand `PB_HEAP_EXT_TIERS[tier_idx]`.
 ///
-/// Low-concurrency workloads keep the tier pairing (`single_slots >= EXT_RENDER_TIERS[tier_idx].1`)
-/// so heavy 3D scenes and single-pass TVB workloads expand to 128 MiB / 256 MiB without partial
-/// render spills. Once `active_render_vms` reaches Tier 0's pass-slot ceiling (`8`), single-pass
-/// light renders stay on their 64 MiB base PB heap unless the VM has submitted overlapping or
-/// multi-pass renders.
+/// Pairs `PB_HEAP_EXT_TIERS[0..3]` (64 / 128 / 256 MiB) with `EXT_RENDER_TIERS[1..4]`
+/// (18 / 32 / 48 pass slots) so shallow desktop/compositor VMs on Tier 0 stay on their 16 MiB
+/// base PB heap while multi-pass and deep pipelined 3D workloads still expand to 64 / 128 /
+/// 256 MiB without TVB partial-render spills. Once `active_render_vms` reaches Tier 0's
+/// pass-slot ceiling (`8`), single-pass light renders stay on their 16 MiB base PB heap unless
+/// the VM has submitted genuine multi-pass or deep pipelined renders.
 fn pb_heap_ext_eligible(
     single_slots: usize,
     tier_idx: usize,
     active_render_vms: u32,
     has_multipass_demand: bool,
 ) -> bool {
-    if single_slots < EXT_RENDER_TIERS[tier_idx].1 {
+    let render_tier_idx = tier_idx + 1;
+    if render_tier_idx >= EXT_RENDER_TIERS.len()
+        || single_slots < EXT_RENDER_TIERS[render_tier_idx].1
+    {
         return false;
     }
     if (active_render_vms as usize) >= EXT_RENDER_TIERS[0].1 && !has_multipass_demand {
@@ -2039,32 +2171,137 @@ pub(crate) enum PbOwnerArena {
     ),
 }
 
+/// Lazily allocated full-size (`TPC_SIZE` = 16 MiB, `TILEMAP_SIZE` = 8 MiB) buffers for base
+/// pass slots `0..BASE_RENDER_SLOTS`, mapped at the canonical `client::TPC` / `client::TILEMAP`
+/// VAs (disjoint from the compact tail VAs) only when a render geometry exceeds
+/// `TPC_SLOT_SIZE` or `TILEMAP_SLOT_SIZE`.
+pub(crate) struct LargePassBuffers(crate::cleanup::Deferred<LargePassInner>);
+impl core::ops::Deref for LargePassBuffers {
+    type Target = LargePassInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+pub(crate) struct LargePassInner {
+    pub(crate) tpc: KVec<Arc<super::object::FwObject>>,
+    pub(crate) tilemap: KVec<Arc<super::object::FwObject>>,
+    pub(crate) tpc_dirty: [AtomicU64; BASE_RENDER_SLOTS],
+    pub(crate) tilemap_dirty: [AtomicU64; BASE_RENDER_SLOTS],
+    pub(crate) tilemap_last: [AtomicU64; BASE_RENDER_SLOTS],
+    pub(crate) tilemap_clean: [AtomicU64; BASE_RENDER_SLOTS],
+    _objects: Objects,
+    _bind: mmu::VmBind,
+    _live: Arc<super::vm::LiveToken>,
+}
+impl LargePassBuffers {
+    const TOTAL_BYTES: u64 = (BASE_RENDER_SLOTS as u64)
+        * (super::hw::client::TPC_SIZE + super::hw::client::TILEMAP_SIZE);
+
+    fn new(
+        factory: &Factory,
+        bind: &mmu::VmBind,
+        vm: &mmu::Vm,
+        live: &Arc<super::vm::LiveToken>,
+    ) -> Result<Arc<Self>> {
+        let mut objects = factory.objects(vm);
+        let mut tpc = KVec::with_capacity(BASE_RENDER_SLOTS, GFP_KERNEL)?;
+        let mut tilemap = KVec::with_capacity(BASE_RENDER_SLOTS, GFP_KERNEL)?;
+        let sh = super::object::Class::Shared;
+        for k in 0..BASE_RENDER_SLOTS {
+            let i = k as u64;
+            let off = super::hw::client::pass_off(i);
+            tpc.push(
+                super::graph::alloc(
+                    &mut objects,
+                    super::hw::client::TPC_SIZE as usize,
+                    sh,
+                    super::graph::Client::nc(super::hw::client::TPC + off),
+                    0,
+                    false,
+                )?,
+                GFP_KERNEL,
+            )?;
+            tilemap.push(
+                super::graph::alloc(
+                    &mut objects,
+                    super::hw::client::TILEMAP_SIZE as usize,
+                    sh,
+                    super::graph::Client::nc(super::hw::client::pass_tilemap(i)),
+                    0,
+                    false,
+                )?,
+                GFP_KERNEL,
+            )?;
+        }
+        objects.finish_private()?;
+        Ok(Arc::new(
+            Self(crate::cleanup::Deferred::new(LargePassInner {
+                tpc,
+                tilemap,
+                tpc_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+                tilemap_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+                tilemap_last: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+                tilemap_clean: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+                _objects: objects,
+                _bind: bind.clone(),
+                _live: live.clone(),
+            })?),
+            GFP_KERNEL,
+        )?)
+    }
+}
+
 /// Keeps the arena owning a retained pass slot alive through displacement.
 #[derive(Clone)]
 pub(crate) enum PassOwnerArena {
-    Base(Arc<RenderArena>),
+    Base(Arc<RenderArena>, Option<Arc<LargePassBuffers>>),
     Ext(Arc<RenderExtArena>),
 }
 
 impl PassOwnerArena {
-    /// Returns the pass slot and its dirty/clean WC span trackers for global slot `k`.
-    pub(crate) fn pass_and_dirty(&self, k: usize) -> Option<(&PassSlot, PassDirty<'_>)> {
+    /// Returns the pass slot, its active TPC/tilemap buffers, and its dirty/clean WC span
+    /// trackers for global slot `k`.
+    pub(crate) fn pass_tpc_tilemap_and_dirty(
+        &self,
+        k: usize,
+    ) -> Option<(&PassSlot, &FwObject, &FwObject, PassDirty<'_>)> {
         match self {
-            Self::Base(arena) => Some((
+            Self::Base(arena, Some(large)) => Some((
                 arena.passes.get(k)?,
+                large.tpc.get(k)?.as_ref(),
+                large.tilemap.get(k)?.as_ref(),
                 PassDirty {
-                    tpc: arena.tpc_dirty.get(k)?,
-                    tilemap: arena.tilemap_dirty.get(k)?,
-                    tilemap_last: arena.tilemap_last.get(k)?,
-                    tilemap_clean: arena.tilemap_clean.get(k)?,
+                    tpc: large.tpc_dirty.get(k)?,
+                    tilemap: large.tilemap_dirty.get(k)?,
+                    tilemap_last: large.tilemap_last.get(k)?,
+                    tilemap_clean: large.tilemap_clean.get(k)?,
                     heap: arena.heap_dirty.get(k)?,
                     ct_meta: arena.ct_meta_dirty.get(k)?,
                 },
             )),
+            Self::Base(arena, None) => {
+                let pass = arena.passes.get(k)?;
+                Some((
+                    pass,
+                    pass.tpc.as_ref(),
+                    pass.tilemap.as_ref(),
+                    PassDirty {
+                        tpc: arena.tpc_dirty.get(k)?,
+                        tilemap: arena.tilemap_dirty.get(k)?,
+                        tilemap_last: arena.tilemap_last.get(k)?,
+                        tilemap_clean: arena.tilemap_clean.get(k)?,
+                        heap: arena.heap_dirty.get(k)?,
+                        ct_meta: arena.ct_meta_dirty.get(k)?,
+                    },
+                ))
+            }
             Self::Ext(arena) => {
                 let idx = k.checked_sub(arena.start)?;
+                let pass = arena.passes.get(idx)?;
                 Some((
-                    arena.passes.get(idx)?,
+                    pass,
+                    pass.tpc.as_ref(),
+                    pass.tilemap.as_ref(),
                     PassDirty {
                         tpc: arena.tpc_dirty.get(idx)?,
                         tilemap: arena.tilemap_dirty.get(idx)?,
@@ -2076,6 +2313,13 @@ impl PassOwnerArena {
                 ))
             }
         }
+    }
+
+    /// Returns the pass slot and its dirty/clean WC span trackers for global slot `k`.
+    #[allow(dead_code)]
+    pub(crate) fn pass_and_dirty(&self, k: usize) -> Option<(&PassSlot, PassDirty<'_>)> {
+        let (pass, _, _, dirty) = self.pass_tpc_tilemap_and_dirty(k)?;
+        Some((pass, dirty))
     }
 }
 
@@ -2093,6 +2337,10 @@ struct Ready {
     /// SCS-capable units, for jobs with compute scratch.
     compute_scs: Option<Arc<ComputeUnitSet>>,
     render: Option<Arc<RenderArena>>,
+    /// Lazily allocated full-size (`TPC_SIZE` / `TILEMAP_SIZE`) buffers for base pass slots
+    /// `0..BASE_RENDER_SLOTS`, created only when a command exceeds compact capacity and released
+    /// when idle.
+    large_passes: Option<Arc<LargePassBuffers>>,
     /// Demand-grown extension render pass tiers (`EXT_RENDER_TIERS`).
     render_ext: [Option<Arc<RenderExtArena>>; EXT_RENDER_TIERS.len()],
     /// Demand-grown contiguous PB heap extension tiers (`PB_HEAP_EXT_TIERS`).
@@ -2111,9 +2359,12 @@ struct Ready {
     /// Single-VM render pass slot target (excluding multi-VM Tier 1 expansion), gating
     /// `PB_HEAP_EXT_TIERS` so concurrent light-render VMs do not allocate 256 MiB PB heaps.
     single_vm_render_slots: usize,
-    /// True once this VM has submitted overlapping or multi-pass renders, used to gate optional
-    /// PB heap expansion under high multi-VM concurrency.
+    /// True once this VM has submitted genuine multi-pass or deep pipelined renders, used to gate
+    /// optional PB heap expansion under high multi-VM concurrency.
     has_multipass_demand: bool,
+    /// Monotonic timestamp (ns) when this VM began a continuous run of depth-1 single-pass
+    /// renders while holding excess Tier 1..3 pass slots or PB heap tiers (`0` if inactive).
+    low_depth_since_ns: u64,
     /// Device-wide count of open rendering VMs; decremented once on `Cache::close()` or drop.
     render_vm_counter: Option<Arc<AtomicU32>>,
     /// Last compute submission and the back-to-back run it continues.
@@ -2325,6 +2576,13 @@ pub(crate) struct Cache {
     preparing_renders: AtomicU32,
     /// Monotonic timestamp (ns) when `active_render_passes` last drained to zero (0 if active).
     render_idle_since_ns: AtomicU64,
+    /// Compute commands across prepared jobs on this VM that have not yet retired and dropped.
+    active_compute_jobs: AtomicU32,
+    /// `Cache::prepare` compute calls that have exited `ready` and not yet incremented
+    /// `active_compute_jobs`, preventing idle compute shrink from racing in that window.
+    preparing_computes: AtomicU32,
+    /// Monotonic timestamp (ns) when `active_compute_jobs` last drained to zero (0 if active).
+    compute_idle_since_ns: AtomicU64,
     pub(crate) factory: Factory,
     bind: mmu::VmBind,
     live: Arc<super::vm::LiveToken>,
@@ -2341,6 +2599,18 @@ impl<'a> RenderPrepGuard<'a> {
 impl Drop for RenderPrepGuard<'_> {
     fn drop(&mut self) {
         self.0.preparing_renders.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+struct ComputePrepGuard<'a>(&'a Cache);
+impl<'a> ComputePrepGuard<'a> {
+    fn enter(cache: &'a Cache) -> Self {
+        cache.preparing_computes.fetch_add(1, Ordering::AcqRel);
+        Self(cache)
+    }
+}
+impl Drop for ComputePrepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.preparing_computes.fetch_sub(1, Ordering::AcqRel);
     }
 }
 impl Cache {
@@ -2371,6 +2641,9 @@ impl Cache {
             active_render_passes: AtomicU32::new(0),
             preparing_renders: AtomicU32::new(0),
             render_idle_since_ns: AtomicU64::new(0),
+            active_compute_jobs: AtomicU32::new(0),
+            preparing_computes: AtomicU32::new(0),
+            compute_idle_since_ns: AtomicU64::new(0),
             factory, bind, live, budget, shared }),
             GFP_KERNEL,
         )
@@ -2475,6 +2748,9 @@ impl Cache {
     }
 
     fn release_render_passes(&self, count: u32) {
+        if count == 0 {
+            return;
+        }
         let previous = self.active_render_passes.fetch_sub(count, Ordering::AcqRel);
         debug_assert!(previous >= count);
         if previous == count {
@@ -2483,10 +2759,23 @@ impl Cache {
         }
     }
 
-    /// Shrinks this VM's full (`8192`-page / 32 MiB) base render UMA pools to `2048` pages (8 MiB)
-    /// once it has been render-idle for `shrink_ms`, where firmware can't reach the descriptor,
-    /// and releases its demand-grown render memory ([`Self::release_idle_ext`]).
-    /// Returns the milliseconds left of that time if the VM is still counting it down. A pool
+    fn release_compute_jobs(&self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let previous = self.active_compute_jobs.fetch_sub(count, Ordering::AcqRel);
+        debug_assert!(previous >= count);
+        if previous == count {
+            self.compute_idle_since_ns
+                .store(super::engine::now_ns(), Ordering::Release);
+        }
+    }
+
+    /// Shrinks this VM's full (`8192`-page / 32 MiB) base render UMA pools and shared compute UMA
+    /// pool to `2048` pages (8 MiB) once their engine has been idle for `shrink_ms`, where
+    /// firmware can't reach the descriptor, and releases demand-grown render and compute
+    /// extension memory ([`Self::release_idle_ext`]).
+    /// Returns the shortest milliseconds left if either engine is still counting down. A pool
     /// that can't shrink yet is tried again `shrink_ms` after later GPU work (`run_poll()`).
     ///
     /// Lock order: `self.ready` -> `shared.state` (matching `prepare()`).
@@ -2502,48 +2791,109 @@ impl Cache {
         if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
             return None;
         }
-        let arena = ready.render.clone()?;
-        let has_ext = ready.render_ext[IDLE_RENDER_TIERS..]
-            .iter()
-            .any(Option::is_some)
-            || ready.pb_heap_ext.iter().any(Option::is_some);
-        if !has_ext && !ready.grow.running() && !arena.uma_can_shrink() {
-            return None;
+        let mut next_ms: Option<u32> = None;
+
+        // 1. Render idle shrink (base UMA + extension pass tiers + PB heap tiers + large passes).
+        if let Some(arena) = ready.render.clone() {
+            let has_ext = ready.render_ext[IDLE_RENDER_TIERS..]
+                .iter()
+                .any(Option::is_some)
+                || ready.pb_heap_ext.iter().any(Option::is_some)
+                || ready.large_passes.is_some();
+            if has_ext || ready.grow.running() || arena.uma_can_shrink() {
+                let renders_unpublished = self.renders_unpublished();
+                let since = self.render_idle_since_ns.load(Ordering::Acquire);
+                if since != 0
+                    && self.active_render_passes.load(Ordering::Acquire) == 0
+                    && self.preparing_renders.load(Ordering::Acquire) == 0
+                    && !renders_unpublished
+                {
+                    if !super::pools::uma_shrink::idle_long(since, now, shrink_ms) {
+                        let rem =
+                            super::pools::uma_shrink::remaining_idle_ms(since, now, shrink_ms)
+                                .max(50);
+                        next_ms = Some(next_ms.map_or(rem, |cur| cur.min(rem)));
+                    } else {
+                        ready.grow.cancel();
+                        arena.shrink_uma(
+                            shared,
+                            &self.active_render_passes,
+                            &self.preparing_renders,
+                            renders_unpublished,
+                        );
+                        if has_ext {
+                            self.release_idle_ext(&mut ready, vm, shared, arena.pools.heap_blocks());
+                        }
+                    }
+                }
+            }
         }
-        let renders_unpublished = self.renders_unpublished();
-        // Zero until the VM's first render retires.
-        let since = self.render_idle_since_ns.load(Ordering::Acquire);
-        if since == 0
-            || self.active_render_passes.load(Ordering::Acquire) != 0
-            || self.preparing_renders.load(Ordering::Acquire) != 0
-            || renders_unpublished
-        {
-            return None;
+
+        // 2. Compute idle shrink (extension compute units + shared compute UMA 32 MiB -> 8 MiB).
+        let has_compute_ext = ready.compute_ext.is_some();
+        let can_shrink_compute_uma = ready
+            .compute_uma
+            .as_deref()
+            .is_some_and(SharedComputeUmaInner::uma_can_shrink);
+        if has_compute_ext || can_shrink_compute_uma {
+            let since = self.compute_idle_since_ns.load(Ordering::Acquire);
+            if since != 0
+                && self.active_compute_jobs.load(Ordering::Acquire) == 0
+                && self.preparing_computes.load(Ordering::Acquire) == 0
+            {
+                if !super::pools::uma_shrink::idle_long(since, now, shrink_ms) {
+                    let rem = super::pools::uma_shrink::remaining_idle_ms(since, now, shrink_ms)
+                        .max(50);
+                    next_ms = Some(next_ms.map_or(rem, |cur| cur.min(rem)));
+                } else {
+                    if has_compute_ext {
+                        let ext_released = shared
+                            .with_unharmed_firmware(|fw| {
+                                fw.slots.release_idle_compute(
+                                    vm.id,
+                                    BASE_COMPUTE_UNITS..super::hw::sizes::COMPUTE_UNITS,
+                                )
+                            })
+                            .unwrap_or(false);
+                        if ext_released {
+                            let dropped = ready.compute_ext.take();
+                            ready.burst = 0;
+                            drop(dropped);
+                        }
+                    }
+                    if let Some(uma) = ready.compute_uma.clone().filter(|u| u.uma_can_shrink()) {
+                        let active_compute = &self.active_compute_jobs;
+                        let prep_compute = &self.preparing_computes;
+                        uma.shrink_idle(|detach| {
+                            shared
+                                .with_unharmed_firmware(|fw| {
+                                    if active_compute.load(Ordering::Acquire) != 0
+                                        || prep_compute.load(Ordering::Acquire) != 0
+                                        || !fw
+                                            .slots
+                                            .detach_idle_compute_uma(uma.uma_slot_idx, uma.id)
+                                    {
+                                        return false;
+                                    }
+                                    detach()
+                                })
+                                .unwrap_or(false)
+                        });
+                    }
+                }
+            }
         }
-        if !super::pools::uma_shrink::idle_long(since, now, shrink_ms) {
-            return Some(
-                super::pools::uma_shrink::remaining_idle_ms(since, now, shrink_ms).max(50),
-            );
-        }
-        ready.grow.cancel();
-        arena.shrink_uma(
-            shared,
-            &self.active_render_passes,
-            &self.preparing_renders,
-            renders_unpublished,
-        );
-        if has_ext {
-            self.release_idle_ext(&mut ready, vm, shared, arena.pools.heap_blocks());
-        }
-        None
+
+        next_ms
     }
 
     /// Stops this idle VM's next renders from using its demand-grown pass slot tiers (beyond the
-    /// first [`IDLE_RENDER_TIERS`]) and PB heap,
+    /// first [`IDLE_RENDER_TIERS`]), PB heap extensions, and lazily promoted large base buffers,
     /// and releases what the hardware is done with: pass slot tiers, highest first, once another
-    /// render displaced each of their slots, and the PB heap beyond `base_blocks` once
-    /// [`super::pools::Pools::release_idle_heap`] allows. What the VM needs again
-    /// [`Self::prepare`] takes back, or has allocated anew ([`Self::grow_ext`]).
+    /// render displaced each of their slots, large base buffers once base slots are displaced,
+    /// and the PB heap beyond `base_blocks` once [`super::pools::Pools::release_idle_heap`]
+    /// allows. What the VM needs again [`Self::prepare`] takes back, or has allocated anew
+    /// ([`Self::grow_ext`]).
     ///
     /// The caller holds `Cache::ready` and saw no render prepared, accepted or in flight, so none
     /// can start before this returns.
@@ -2555,9 +2905,13 @@ impl Cache {
         shared: &Shared,
         base_blocks: u32,
     ) {
+        let render_ext_grown = ready.render_ext[IDLE_RENDER_TIERS..]
+            .iter()
+            .any(Option::is_some);
         let heap_grown = ready.pb_heap_ext.iter().any(Option::is_some);
+        let has_large = ready.large_passes.is_some();
         let backed = ready.render_ext.each_ref().map(Option::is_some);
-        let Some((keep_tiers, heap_free)) = shared.with_unharmed_firmware(|fw| {
+        let Some((keep_tiers, heap_free, large_free)) = shared.with_unharmed_firmware(|fw| {
             let mut keep = EXT_RENDER_TIERS.len();
             while keep > IDLE_RENDER_TIERS {
                 let (start, end) = EXT_RENDER_TIERS[keep - 1];
@@ -2567,7 +2921,9 @@ impl Cache {
                 keep -= 1;
             }
             let heap_free = heap_grown && fw.pools.release_idle_heap(vm, base_blocks);
-            (keep, heap_free)
+            let large_free =
+                has_large && fw.slots.release_idle_passes(vm.id, 0..BASE_RENDER_SLOTS);
+            (keep, heap_free, large_free)
         }) else {
             return;
         };
@@ -2575,9 +2931,12 @@ impl Cache {
         ready.heap_tiers = 0;
         ready.single_vm_render_slots = 0;
         ready.has_multipass_demand = false;
+        ready.low_depth_since_ns = 0;
         ready.render_burst = 0;
-        ready.grow.gave_back();
-        ready.slot_hold.start();
+        if render_ext_grown || heap_grown {
+            ready.grow.gave_back();
+            ready.slot_hold.start();
+        }
         if heap_grown {
             ready.heap_hold.start();
         }
@@ -2594,9 +2953,78 @@ impl Cache {
                 }
             }
         }
+        if large_free {
+            if let Some(_large) = ready.large_passes.take() {
+                released += LargePassBuffers::TOTAL_BYTES;
+            }
+        }
         super::pools::UMA_SHRINK
             .ext_released
             .fetch_add(released, Ordering::Relaxed);
+    }
+
+    /// Demotes and releases already-displaced excess extension tiers (`render_ext[1..]` and
+    /// `pb_heap_ext[..]`) on an active VM that has rendered strictly depth-1 single-pass frames
+    /// for at least [`LOW_DEPTH_DECAY_NS`], keeping Tier 0 (`2..8`) warm for zero hitching.
+    /// Caller holds `Cache::ready` and saw `active_passes == 0` and `!renders_unpublished`.
+    #[inline(never)]
+    fn decay_active_excess_ext(
+        &self,
+        ready: &mut Ready,
+        vm: &Arc<VmState>,
+        shared: &Shared,
+        base_blocks: u32,
+    ) {
+        const ACTIVE_KEEP_TIERS: usize = 1;
+        let heap_grown = ready.pb_heap_ext.iter().any(Option::is_some);
+        let has_excess_slots = ready.render_ext[ACTIVE_KEEP_TIERS..]
+            .iter()
+            .any(Option::is_some);
+        if !heap_grown && !has_excess_slots {
+            return;
+        }
+        let backed = ready.render_ext.each_ref().map(Option::is_some);
+        let Some((keep_tiers, heap_free)) = shared.with_unharmed_firmware(|fw| {
+            let mut keep = EXT_RENDER_TIERS.len();
+            while keep > ACTIVE_KEEP_TIERS {
+                let (start, end) = EXT_RENDER_TIERS[keep - 1];
+                if backed[keep - 1] && !fw.slots.release_idle_passes(vm.id, start..end) {
+                    break;
+                }
+                keep -= 1;
+            }
+            let heap_free = heap_grown && fw.pools.release_idle_heap(vm, base_blocks);
+            (keep, heap_free)
+        }) else {
+            return;
+        };
+        ready.render_tiers = ready.render_tiers.min(ACTIVE_KEEP_TIERS);
+        ready.heap_tiers = 0;
+        ready.single_vm_render_slots = BASE_RENDER_SLOTS;
+        ready.render_burst = 0;
+        ready.has_multipass_demand = false;
+        ready.low_depth_since_ns = 0;
+        if heap_grown {
+            ready.heap_hold.start();
+        }
+        let mut released = 0;
+        for tier in ready.render_ext[keep_tiers..].iter_mut() {
+            if let Some(tier) = tier.take() {
+                released += render_ext_tier_bytes(tier.passes.len()).0;
+            }
+        }
+        if heap_free {
+            for tier in ready.pb_heap_ext.iter_mut() {
+                if let Some(tier) = tier.take() {
+                    released += pb_heap_ext_tier_bytes(tier.blocks).0;
+                }
+            }
+        }
+        if released != 0 {
+            super::pools::UMA_SHRINK
+                .ext_released
+                .fetch_add(released, Ordering::Relaxed);
+        }
     }
 
     /// Whether accepted renders still hold standby reservations, that is, are not yet
@@ -2639,6 +3067,7 @@ impl Cache {
                 ready.compute_uma_occ.take(),
                 ready.compute_scs.take(),
                 ready.render.take(),
+                ready.large_passes.take(),
                 core::mem::take(&mut ready.render_ext),
                 core::mem::take(&mut ready.pb_heap_ext),
                 pb_ext,
@@ -2851,6 +3280,7 @@ impl Cache {
             .iter()
             .filter(|c| matches!(c, Command::Compute(_)))
             .count();
+        let compute_count: u32 = computes.try_into()?;
         let compute = computes != 0;
         let render_count: u32 = commands
             .iter()
@@ -2861,6 +3291,26 @@ impl Cache {
         let has_mesh_output = commands
             .iter()
             .any(|c| matches!(c, Command::Render(r) if r.mesh_output()));
+        let mut needs_large_pass = false;
+        for c in commands {
+            if let Command::Render(r) = c {
+                let g = super::encode::Geometry::new_for(
+                    &r.cmd,
+                    0,
+                    hints.num_clusters,
+                    hints.gpu_generation,
+                );
+                g.validate_capacity(
+                    super::hw::client::TPC_SIZE,
+                    super::hw::client::TILEMAP_SIZE,
+                )?;
+                if g.tpc_bytes > super::hw::client::TPC_SLOT_SIZE
+                    || g.tilemap_bytes > super::hw::client::TILEMAP_SLOT_SIZE
+                {
+                    needs_large_pass = true;
+                }
+            }
+        }
         // Scratch is sized on top of a pool's base pages: such a job runs on SCS-capable
         // storage, for all its commands of that engine, whose pools hold the largest of them.
         let scs = |engine: fn(&Command) -> bool| {
@@ -2878,7 +3328,17 @@ impl Cache {
         let compute_scs = compute_seeds.needed != 0;
         let render_scs = render_seeds.needed != 0;
         let mut _render_prep: Option<RenderPrepGuard<'_>> = None;
-        let (compute, compute_ext, compute_uma, render_arena, render_ext, pb_heap_ext, pb_ext) = {
+        let mut _compute_prep: Option<ComputePrepGuard<'_>> = None;
+        let (
+            compute,
+            compute_ext,
+            compute_uma,
+            render_arena,
+            large_passes,
+            render_ext,
+            pb_heap_ext,
+            pb_ext,
+        ) = {
             // Never held by publication, completion, recovery or standby waits, so close() and
             // SUBMITs never block. A held render waits for it (add_late_pb): no GPU wait under it.
             let mut ready = self.ready.lock();
@@ -2924,6 +3384,9 @@ impl Cache {
                     ready.compute_uma_va_idx = pool_va_idx + 1;
                     ready.compute_uma = Some(fresh);
                     ready.compute_uma_occ = Some(occ);
+                }
+                if let Some(uma) = ready.compute_uma.as_ref() {
+                    uma.regrow(&self.factory, &vm.vm)?;
                 }
                 if ready.compute.is_none() {
                     ready.compute = Some(ComputeUnitSet::new(
@@ -2986,6 +3449,9 @@ impl Cache {
                     }
                 }
             }
+            if compute {
+                _compute_prep = Some(ComputePrepGuard::enter(self));
+            }
             if render && ready.render.is_none() {
                 let start = hints.next_pb_slot.fetch_add(1, Ordering::Relaxed) as usize;
                 let base_pb_slots = pick_base_pb_slots(start, hints.quarantined_pb_mask);
@@ -3001,6 +3467,14 @@ impl Cache {
                     ready.render_vm_counter = Some(hints.active_render_vms.clone());
                 }
             }
+            if render && needs_large_pass && ready.large_passes.is_none() {
+                ready.large_passes = Some(LargePassBuffers::new(
+                    &self.factory,
+                    &self.bind,
+                    &vm.vm,
+                    &self.live,
+                )?);
+            }
             if render_scs {
                 ready.render.as_ref().ok_or(EINVAL)?.ensure_scs(
                     &self.factory,
@@ -3014,15 +3488,35 @@ impl Cache {
                 }
                 let active_passes = self.active_render_passes.load(Ordering::Acquire);
                 let active_vms = hints.active_render_vms.load(Ordering::Acquire);
-                if active_passes != 0
-                    || (render_count as usize) >= RENDER_BURST_COMMANDS
+                let now_mono = super::engine::now_ns();
+                if (render_count as usize) >= RENDER_BURST_COMMANDS
+                    || (active_passes as usize).saturating_add(render_count as usize) >= 4
                     || has_mesh_output
                 {
                     ready.has_multipass_demand = true;
+                    ready.low_depth_since_ns = 0;
+                } else if active_passes == 0 && render_count == 1 {
+                    let has_excess = ready.render_tiers > 1
+                        || ready.heap_tiers > 0
+                        || ready.render_ext[1..].iter().any(Option::is_some)
+                        || ready.pb_heap_ext.iter().any(Option::is_some);
+                    if !has_excess {
+                        ready.low_depth_since_ns = 0;
+                    } else if ready.low_depth_since_ns == 0 {
+                        ready.low_depth_since_ns = now_mono;
+                    } else if now_mono.saturating_sub(ready.low_depth_since_ns)
+                        >= LOW_DEPTH_DECAY_NS
+                        && !self.renders_unpublished()
+                    {
+                        let base_blocks = ready.base_heap_blocks();
+                        self.decay_active_excess_ext(&mut ready, vm, &self.shared, base_blocks);
+                    }
+                } else {
+                    ready.low_depth_since_ns = 0;
                 }
                 let idle = super::pools::uma_shrink::idle_long(
                     self.render_idle_since_ns.load(Ordering::Acquire),
-                    super::engine::now_ns(),
+                    now_mono,
                     super::pools::uma_shrink::IDLE_SHRINK_MS,
                 );
                 ready.slot_hold.note_renders(render_count, idle);
@@ -3094,8 +3588,10 @@ impl Cache {
                     let single_slots = ready.single_vm_render_slots;
                     let has_multipass = ready.has_multipass_demand;
                     for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
+                        let render_tier_idx = idx + 1;
                         if !pb_heap_ext_eligible(single_slots, idx, active_vms, has_multipass)
-                            || ready.render_ext[idx].is_none()
+                            || render_tier_idx >= EXT_RENDER_TIERS.len()
+                            || ready.render_ext[render_tier_idx].is_none()
                             || ready.heap_hold.active()
                         {
                             break;
@@ -3131,8 +3627,8 @@ impl Cache {
                     }
                 }
                 let backed = ready.backed_tiers();
-                if ready.grow.start(backed, super::engine::now_ns()) && !self.start_grow_ext(vm) {
-                    ready.grow.refused(super::engine::now_ns());
+                if ready.grow.start(backed, now_mono) && !self.start_grow_ext(vm) {
+                    ready.grow.refused(now_mono);
                     ready.grow.stopped();
                 }
                 // Not only for heavy renders: once published the pool can't grow, and this job may
@@ -3184,6 +3680,11 @@ impl Cache {
                     None
                 },
                 if render { ready.render.clone() } else { None },
+                if render {
+                    ready.large_passes.clone()
+                } else {
+                    None
+                },
                 render_ext,
                 pb_heap_ext,
                 pb_ext,
@@ -3315,10 +3816,17 @@ impl Cache {
             }
             return Err(EIO);
         }
-        let cache = if render_count != 0 {
+        if render_count != 0 {
             self.active_render_passes
                 .fetch_add(render_count, Ordering::AcqRel);
             self.render_idle_since_ns.store(0, Ordering::Release);
+        }
+        if compute_count != 0 {
+            self.active_compute_jobs
+                .fetch_add(compute_count, Ordering::AcqRel);
+            self.compute_idle_since_ns.store(0, Ordering::Release);
+        }
+        let cache = if render_count != 0 || compute_count != 0 {
             Some(self.clone())
         } else {
             None
@@ -3329,6 +3837,7 @@ impl Cache {
             compute_uma,
             compute_scs,
             render: render_arena,
+            large_passes,
             render_scs,
             render_ext,
             pb_heap_ext,
@@ -3340,6 +3849,7 @@ impl Cache {
                 cell
             }),
             active_renders: AtomicU32::new(render_count),
+            active_computes: AtomicU32::new(compute_count),
             unpublished_renders: AtomicU32::new(render_count),
             pb_heap_blocks: target_heap_blocks,
             cache,
@@ -3357,6 +3867,8 @@ pub(crate) struct Prepared {
     /// The job's computes use the VM's SCS-capable compute arena (`0..SCS_COMPUTE_UNITS`).
     compute_scs: bool,
     pub(crate) render: Option<Arc<RenderArena>>,
+    /// Lazily promoted full-size (`TPC_SIZE` / `TILEMAP_SIZE`) buffers for base slots `0..2`.
+    pub(crate) large_passes: Option<Arc<LargePassBuffers>>,
     /// The job's renders use the arena's SCS-capable allocators (`render.scs`).
     render_scs: bool,
     /// The VM's demand-grown extension render pass tiers when the job was prepared.
@@ -3368,11 +3880,13 @@ pub(crate) struct Prepared {
     pb_ext: [SetOnce<Arc<PoolExtArena>>; EXT_PB_SLOTS],
     /// Render commands still accounted against `Cache::active_render_passes`.
     active_renders: AtomicU32,
+    /// Compute commands still accounted against `Cache::active_compute_jobs`.
+    active_computes: AtomicU32,
     /// Render commands of this job whose standby reservation has not yet been committed.
     unpublished_renders: AtomicU32,
     /// Backed PB heap block count reserved for this job's standby epochs.
     pb_heap_blocks: u32,
-    /// The VM cache holding the standby PB epoch pool.
+    /// The VM cache holding the standby PB epoch pool and idle shrink counters.
     cache: Option<Arc<Cache>>,
 }
 
@@ -3382,6 +3896,7 @@ impl Drop for Prepared {
             return;
         };
         cache.release_render_passes(*self.active_renders.get_mut());
+        cache.release_compute_jobs(*self.active_computes.get_mut());
         cache.release_reserved(*self.unpublished_renders.get_mut(), self.pb_heap_blocks);
     }
 }
@@ -3646,10 +4161,34 @@ impl Prepared {
                 .ok_or(EINVAL),
         }
     }
+    /// Active TPC and tilemap buffers for pass slot `k`: lazily promoted full-size buffers for
+    /// base slots `0..BASE_RENDER_SLOTS` when present, otherwise the slot's compact buffers.
+    pub(crate) fn render_pass_tpc_tilemap(&self, k: usize) -> Result<(&Arc<FwObject>, &Arc<FwObject>)> {
+        let pass = self.render_pass(k)?;
+        if k < BASE_RENDER_SLOTS {
+            if let Some(large) = self.large_passes.as_ref() {
+                return Ok((
+                    large.tpc.get(k).ok_or(EINVAL)?,
+                    large.tilemap.get(k).ok_or(EINVAL)?,
+                ));
+            }
+        }
+        Ok((&pass.tpc, &pass.tilemap))
+    }
     /// The dirty high-water marks and clean prefix trackers for pass slot `k`.
     pub(crate) fn render_pass_dirty(&self, k: usize) -> Result<PassDirty<'_>> {
         let base = self.render()?;
         if k < base.passes.len() {
+            if let Some(large) = self.large_passes.as_ref() {
+                return Ok(PassDirty {
+                    tpc: &large.tpc_dirty[k],
+                    tilemap: &large.tilemap_dirty[k],
+                    tilemap_last: &large.tilemap_last[k],
+                    tilemap_clean: &large.tilemap_clean[k],
+                    heap: &base.heap_dirty[k],
+                    ct_meta: &base.ct_meta_dirty[k],
+                });
+            }
             Ok(PassDirty {
                 tpc: &base.tpc_dirty[k],
                 tilemap: &base.tilemap_dirty[k],
@@ -3684,8 +4223,9 @@ impl Prepared {
         ct_meta: u64,
     ) -> Result {
         let pass = self.render_pass(k)?;
-        if tpc > pass.tpc.size as u64
-            || tilemap > pass.tilemap.size as u64
+        let (tpc_obj, tilemap_obj) = self.render_pass_tpc_tilemap(k)?;
+        if tpc > tpc_obj.size as u64
+            || tilemap > tilemap_obj.size as u64
             || heap > pass.heap.size as u64
             || (ct_meta != 0 && pass.ct_meta.as_deref().is_none_or(|m| ct_meta > m.size as u64))
         {
@@ -3704,7 +4244,7 @@ impl Prepared {
     pub(crate) fn pass_owner_arena(&self, k: usize) -> Option<PassOwnerArena> {
         let base = self.render.as_ref()?;
         if k < base.passes.len() {
-            Some(PassOwnerArena::Base(base.clone()))
+            Some(PassOwnerArena::Base(base.clone(), self.large_passes.clone()))
         } else {
             self.render_ext_for(k)
                 .map(|(tier, _)| PassOwnerArena::Ext(tier.clone()))

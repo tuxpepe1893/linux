@@ -42,7 +42,7 @@ use std::sync::{Arc, MutexGuard};
 
 pub const GFP_KERNEL: u32 = 0;
 const EXT_RENDER_TIERS: [(usize, usize); 4] = [(2, 8), (8, 18), (18, 32), (32, 48)];
-const PB_HEAP_EXT_TIERS: [(u32, u32); 2] = [(512, 1024), (1024, 2048)];
+const PB_HEAP_EXT_TIERS: [(u32, u32); 3] = [(128, 512), (512, 1024), (1024, 2048)];
 const fn render_ext_tier_bytes(slots: usize) -> (u64, u64) { (slots as u64, 0) }
 const fn pb_heap_ext_tier_bytes(blocks: u32) -> (u64, u64) { (blocks as u64, 0) }
 
@@ -74,7 +74,7 @@ impl Alive { fn new(n: &Arc<AtomicI32>) -> Self { n.fetch_add(1, Ordering::Relax
 impl Drop for Alive { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); } }
 
 struct PoolSet;
-impl PoolSet { fn heap_blocks(&self) -> u32 { 512 } }
+impl PoolSet { fn heap_blocks(&self) -> u32 { 128 } }
 struct RenderArena { pools: PoolSet }
 struct RenderExtArena { passes: Vec<()>, _alive: Alive }
 struct PbHeapExtArena { blocks: u32, _alive: Alive }
@@ -101,7 +101,7 @@ impl Shared { fn arm_uma_shrink(&self, _ms: u32) { self.armed.fetch_add(1, Order
 struct Ready {
     render: Option<Arc<RenderArena>>,
     render_ext: [Option<Arc<RenderExtArena>>; 4],
-    pb_heap_ext: [Option<Arc<PbHeapExtArena>>; 2],
+    pb_heap_ext: [Option<Arc<PbHeapExtArena>>; 3],
     grow: idle_ext::Grow,
 }
 __READY__
@@ -125,7 +125,7 @@ impl Cache {
 
     fn build_ext(&self, vm: &VmState, tier: (usize, usize), base: u32) -> Option<GrownTier> {
         assert!(self.ready.is_free(), "the VM's lock must not be held while a tier is built");
-        assert_eq!(base, 512);
+        assert_eq!(base, 128);
         self.built.lock().unwrap().push(tier);
         let during = self.during.lock().unwrap().take();
         if let Some(mut during) = during {
@@ -170,7 +170,7 @@ fn setup() -> (Arc<Cache>, Arc<VmState>) {
         ready: Mutex(std::sync::Mutex::new(Ready {
             render: Some(Arc::new(RenderArena { pools: PoolSet })),
             render_ext: [const { None }; 4],
-            pb_heap_ext: [const { None }; 2],
+            pb_heap_ext: [const { None }; 3],
             grow,
         })),
         closed: AtomicBool::new(false),

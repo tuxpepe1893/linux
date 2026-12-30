@@ -1118,11 +1118,12 @@ impl Firmware {
                 }
                 let k = f.claims.pass[m] as usize;
                 let pass = f.job.resources.render_pass(k)?;
+                let (tpc, _) = f.job.resources.render_pass_tpc_tilemap(k)?;
                 let bytes = pass.ta_work.r64(work::ta::TPC_BYTES)?;
-                if bytes == 0 || bytes > pass.tpc.size as u64 {
+                if bytes == 0 || bytes > tpc.size as u64 {
                     return Err(ERANGE);
                 }
-                pass.tpc.fill(0, 0, bytes as usize)?;
+                tpc.fill(0, 0, bytes as usize)?;
                 cleaned = true;
             }
             if cleaned {
@@ -3513,12 +3514,16 @@ impl Firmware {
                     Geometry::new_for(&r.cmd, 0, self.cfg.num_clusters, self.cfg.gpu_generation);
                 let n = job.resources.render_passes()?;
                 if (0..n).all(|k| {
-                    job.resources.render_pass(k).is_err_and(|_| true)
-                        || job.resources.render_pass(k).is_ok_and(|slot| {
-                            geometry
-                                .validate_capacity(slot.tpc.size as u64, slot.tilemap.size as u64)
-                                .is_err()
-                        })
+                    job.resources
+                        .render_pass_tpc_tilemap(k)
+                        .is_err_and(|_| true)
+                        || job.resources
+                            .render_pass_tpc_tilemap(k)
+                            .is_ok_and(|(tpc, tilemap)| {
+                                geometry
+                                    .validate_capacity(tpc.size as u64, tilemap.size as u64)
+                                    .is_err()
+                            })
                 }) {
                     return Err(E2BIG);
                 }
@@ -4495,10 +4500,11 @@ impl Firmware {
         };
         f.has_timestamps |= !cmd.timestamp_outputs.is_empty();
         let p = resources.render_pass(k)?;
-        let pass = p.refs();
+        let (tpc, tilemap) = resources.render_pass_tpc_tilemap(k)?;
+        let pass = p.refs_with(tpc, tilemap);
         let heap_bytes = if cmd.cmd.layers > 1 { 0x1000 } else { 0x200 };
         geometry.layer_metadata = pass.heap_gva + if cmd.cmd.layers > 1 { 0x200 } else { 0 };
-        geometry.validate_capacity(p.tpc.size as u64, p.tilemap.size as u64)?;
+        geometry.validate_capacity(tpc.size as u64, tilemap.size as u64)?;
         // Pair 0 has a single serialized TA ring, so consecutive clustered TAs on the same VM
         // never overlap on the shared per-VM 64-segment tilemap buffer (`CT`), while each pass
         // owns its own zeroed clustering metadata (`CT_META`).

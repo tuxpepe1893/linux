@@ -615,9 +615,9 @@ impl Allocator {
         )?)
     }
     /// Allocates the `6 x 4 MiB` detachable pieces at `[pool_va + 8 MiB, pool_va + 32 MiB)` of a
-    /// full (`8192`-page) shrinkable render UMA pool.
+    /// full (`8192`-page) shrinkable UMA pool.
     #[inline(never)]
-    fn alloc_full_detachable_pieces(
+    pub(crate) fn alloc_full_detachable_pieces(
         factory: &Factory,
         vm: &crate::mmu::Vm,
         pool_va: u64,
