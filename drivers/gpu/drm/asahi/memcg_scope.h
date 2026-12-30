@@ -10,5 +10,6 @@ struct mem_cgroup *asahi_memcg_root(void);
 void asahi_memcg_put(struct mem_cgroup *memcg);
 struct mem_cgroup *asahi_memcg_enter(struct mem_cgroup *memcg);
 void asahi_memcg_leave(struct mem_cgroup *old);
+void asahi_gpu_memstat_add(long pages);
 
 #endif

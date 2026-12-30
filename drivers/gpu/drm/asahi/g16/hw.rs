@@ -1547,10 +1547,12 @@ pub(crate) mod client {
     // Host-chosen client VA layout for render pass resources within 0x7020000000..0x7040000000
     // (512 MiB). Firmware takes explicit 64-bit VAs for each pass object rather than indexing
     // by stride:
-    // - Base slots `0..BASE_RENDER_SLOTS` keep 32 MiB intervals with full 16 MiB TPC / 8 MiB
-    //   tilemap capacity for worst-case geometries.
+    // - Base slots `0..BASE_RENDER_SLOTS` keep 32 MiB intervals: normal desktop/4K/6K renders
+    //   use compact 1 MiB TPC / 512 KiB tilemap buffers in the free 4 MiB tail
+    //   (`+0x1c00000..+0x2000000`), leaving `+0x400000..+0x1c00000` unmapped and disjoint for
+    //   lazy full-size 16 MiB TPC / 8 MiB tilemap promotion on worst-case geometries.
     // - Extension slots `BASE_RENDER_SLOTS..RENDER_SLOTS` pack into 8 MiB intervals starting at
-    //   `EXT_PASS_BASE` (`0x7024000000`) with 2 MiB TPC / 1 MiB tilemap capacity, fitting 48
+    //   `EXT_PASS_BASE` (`0x7024000000`) with 1 MiB TPC / 512 KiB tilemap capacity, fitting 48
     //   total pass slots (`0x7020000000..0x703b000000`, leaving 80 MiB free below 0x7040000000).
     pub(crate) const FS_WORK_PAGE: u64 = 0x7020000000;
     pub(crate) const FS_WORK_OFF: u64 = 0;
@@ -1580,12 +1582,21 @@ pub(crate) mod client {
     pub(crate) const TPC_SIZE: u64 = 0x1000000;
     pub(crate) const TILEMAP: u64 = 0x7021400000;
     pub(crate) const TILEMAP_SIZE: u64 = 0x800000;
-    /// Extension pass slot TPC/tilemap sizes (2 MiB / 1 MiB, covering 4K multi-layer and 8K
-    /// passes); base slots keep full `TPC_SIZE` / `TILEMAP_SIZE` for worst-case geometries.
-    pub(crate) const TPC_SLOT_SIZE: u64 = 0x200000;
-    pub(crate) const TILEMAP_SLOT_SIZE: u64 = 0x100000;
+    /// Compact TPC/tilemap sizes (1 MiB / 512 KiB, covering 1C/2C displays up to 6K XDR and
+    /// 4K multi-layer passes); used by extension slots and initially by base slots until a
+    /// command's geometry requires lazy full-size `TPC_SIZE` / `TILEMAP_SIZE` promotion.
+    pub(crate) const TPC_SLOT_SIZE: u64 = 0x100000;
+    pub(crate) const TILEMAP_SLOT_SIZE: u64 = 0x80000;
     pub(crate) const TPC_SLOT_STRIDE: u64 = WORK_STRIDE;
     pub(crate) const EXT_TILEMAP_OFF: u64 = (TPC - FS_WORK_PAGE) + TPC_SLOT_SIZE;
+    /// Disjoint tail offsets inside each base slot's 32 MiB interval (`+0x1c00000..+0x2000000`)
+    /// for compact initial TPC and tilemap buffers so lazy `TPC` / `TILEMAP` promotion never
+    /// overlaps or unmaps in-flight compact buffers.
+    pub(crate) const COMPACT_TPC_OFF: u64 = (TILEMAP - FS_WORK_PAGE) + TILEMAP_SIZE;
+    pub(crate) const COMPACT_TILEMAP_OFF: u64 = COMPACT_TPC_OFF + TPC_SLOT_SIZE;
+    const _: () = assert!(COMPACT_TPC_OFF == 0x1c00000);
+    const _: () = assert!(COMPACT_TILEMAP_OFF + TILEMAP_SLOT_SIZE <= PASS_STRIDE);
+    const _: () = assert!(EXT_TILEMAP_OFF + TILEMAP_SLOT_SIZE <= EXT_PASS_STRIDE);
 
     pub(crate) const fn pass_base(i: u64) -> u64 {
         if i < super::sizes::BASE_RENDER_SLOTS as u64 {

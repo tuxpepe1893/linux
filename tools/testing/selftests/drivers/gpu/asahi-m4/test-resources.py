@@ -461,8 +461,11 @@ pub mod g16 {
         #[derive(Clone)]
         pub enum PbOwnerArena{Base(crate::sync::Arc<RenderArena>),Ext(crate::sync::Arc<RenderArena>,crate::sync::Arc<PoolExtArena>)}
         impl PassOwnerArena{
+            pub fn pass_tpc_tilemap_and_dirty(&self,k:usize)->Option<(&super::slots::PassSlot,&FwObject,&FwObject,PassDirty<'_>)>{
+                match self{Self::Base(a)=>{let p=a.passes.get(k)?;Some((p,p.tpc.as_ref(),p.tilemap.as_ref(),PassDirty{tpc:a.tpc_dirty.get(k)?,tilemap:a.tilemap_dirty.get(k)?,tilemap_last:a.tilemap_last.get(k)?,tilemap_clean:a.tilemap_clean.get(k)?,heap:a.heap_dirty.get(k)?,ct_meta:a.ct_meta_dirty.get(k)?}))}}
+            }
             pub fn pass_and_dirty(&self,k:usize)->Option<(&super::slots::PassSlot,PassDirty<'_>)>{
-                match self{Self::Base(a)=>Some((a.passes.get(k)?,PassDirty{tpc:a.tpc_dirty.get(k)?,tilemap:a.tilemap_dirty.get(k)?,tilemap_last:a.tilemap_last.get(k)?,tilemap_clean:a.tilemap_clean.get(k)?,heap:a.heap_dirty.get(k)?,ct_meta:a.ct_meta_dirty.get(k)?}))}
+                let (p,_,_,d)=self.pass_tpc_tilemap_and_dirty(k)?;Some((p,d))
             }
         }
         std::thread_local!{
@@ -516,6 +519,7 @@ pub mod g16 {
             pub fn render_arena(&self)->Option<crate::sync::Arc<RenderArena>>{self.render.clone()}
             pub fn render_passes(&self)->Result<usize>{self.render.as_deref().map(|r|r.passes.len()).ok_or(EINVAL)}
             pub fn render_pass(&self,k:usize)->Result<&super::slots::PassSlot>{self.render.as_deref().and_then(|r|r.passes.get(k)).ok_or(EINVAL)}
+            pub fn render_pass_tpc_tilemap(&self,k:usize)->Result<(&crate::sync::Arc<FwObject>,&crate::sync::Arc<FwObject>)>{let p=self.render_pass(k)?;Ok((&p.tpc,&p.tilemap))}
             pub fn render_pass_dirty(&self,k:usize)->Result<PassDirty<'_>>{let r=self.render.as_deref().ok_or(EINVAL)?;if k>=r.passes.len(){return Err(EINVAL);}Ok(PassDirty{tpc:&r.tpc_dirty[k],tilemap:&r.tilemap_dirty[k],tilemap_last:&r.tilemap_last[k],tilemap_clean:&r.tilemap_clean[k],heap:&r.heap_dirty[k],ct_meta:&r.ct_meta_dirty[k]})}
             pub fn set_pass_dirty(&self,k:usize,tpc:u64,tilemap:u64,heap:u64)->Result{let p=self.render_pass(k)?;if tpc>p.tpc.size as u64||tilemap>p.tilemap.size as u64||heap>p.heap.size as u64{return Err(E2BIG);}let d=self.render_pass_dirty(k)?;d.tpc.fetch_max(tpc,Ordering::Relaxed);d.tilemap.fetch_max(tilemap,Ordering::Relaxed);d.tilemap_last.store(tilemap,Ordering::Relaxed);d.tilemap_clean.store(0,Ordering::Relaxed);d.heap.fetch_max(heap,Ordering::Relaxed);Ok(())}
             pub fn pass_owner_arena(&self,_k:usize)->Option<PassOwnerArena>{self.render.as_ref().map(|r|PassOwnerArena::Base(r.clone()))}
@@ -561,6 +565,7 @@ pub mod g16 {
             __STANDBY__
             __STANDBY_IMPL__
             __SPARE_EPOCHS__
+            struct LargePassBuffers;
             struct RenderExtArena;
             struct PbHeapExtArena;
             const EXT_RENDER_TIERS: [(); 0] = [];
@@ -573,6 +578,8 @@ pub mod g16 {
                 closed: AtomicBool,
                 active_render_passes: AtomicU32,
                 render_idle_since_ns: AtomicU64,
+                active_compute_jobs: AtomicU32,
+                compute_idle_since_ns: AtomicU64,
                 factory: Factory,
                 budget: Arc<Budget>,
                 shared: Arc<Shared>,
@@ -595,6 +602,8 @@ pub mod g16 {
                         closed: AtomicBool::new(false),
                         active_render_passes: AtomicU32::new(0),
                         render_idle_since_ns: AtomicU64::new(0),
+                        active_compute_jobs: AtomicU32::new(0),
+                        compute_idle_since_ns: AtomicU64::new(0),
                         factory: Factory,
                         budget: Budget::new().unwrap(),
                         shared,
@@ -606,6 +615,7 @@ pub mod g16 {
                 __TAKE_STANDBY_FOR__
                 __RELEASE_RESERVED__
                 __RELEASE_RENDER_PASSES__
+                __RELEASE_COMPUTE_JOBS__
                 __RENDERS_UNPUBLISHED__
             }
 
@@ -650,6 +660,8 @@ pub mod g16 {
                     closed: AtomicBool::new(false),
                     active_render_passes: AtomicU32::new(credits),
                     render_idle_since_ns: AtomicU64::new(0),
+                    active_compute_jobs: AtomicU32::new(0),
+                    compute_idle_since_ns: AtomicU64::new(0),
                     factory: Factory,
                     budget: Budget::new().unwrap(),
                     shared: shared.clone(),
@@ -678,6 +690,7 @@ pub mod g16 {
                 };
                 let prepared = Prepared {
                     active_renders: AtomicU32::new(credits),
+                    active_computes: AtomicU32::new(0),
                     unpublished_renders: AtomicU32::new(credits),
                     pb_heap_blocks: 512,
                     cache: Some(cache.clone()),
@@ -686,6 +699,7 @@ pub mod g16 {
                     compute_uma: None,
                     compute_scs: false,
                     render: None,
+                    large_passes: None,
                     render_scs: false,
                     render_ext: [],
                     pb_heap_ext: [],
@@ -2196,12 +2210,14 @@ pub mod g16 {
         let mut passes=KVec::new();
         for k in 0..g16::hw::sizes::RENDER_SLOTS as u64 {
             let pass=g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64), 0).unwrap();
+            assert_eq!(pass.tpc.size as u64, g16::hw::client::TPC_SLOT_SIZE);
+            assert_eq!(pass.tilemap.size as u64, g16::hw::client::TILEMAP_SLOT_SIZE);
             if k < g16::hw::sizes::BASE_RENDER_SLOTS as u64 {
-                assert_eq!(pass.tpc.size as u64, g16::hw::client::TPC_SIZE);
-                assert_eq!(pass.tilemap.size as u64, g16::hw::client::TILEMAP_SIZE);
+                assert_eq!(pass.tpc.gva.unwrap(), g16::hw::client::pass_base(k) + g16::hw::client::COMPACT_TPC_OFF);
+                assert_eq!(pass.tilemap.gva.unwrap(), g16::hw::client::pass_base(k) + g16::hw::client::COMPACT_TILEMAP_OFF);
             } else {
-                assert_eq!(pass.tpc.size as u64, g16::hw::client::TPC_SLOT_SIZE);
-                assert_eq!(pass.tilemap.size as u64, g16::hw::client::TILEMAP_SLOT_SIZE);
+                assert_eq!(pass.tpc.gva.unwrap(), g16::hw::client::TPC + g16::hw::client::pass_off(k));
+                assert_eq!(pass.tilemap.gva.unwrap(), g16::hw::client::pass_tilemap(k));
             }
             passes.push(pass,0).unwrap();
         }
@@ -3315,16 +3331,16 @@ pub mod g16 {
         assert_eq!(target_render_slots(&mut last, &mut burst, 50_000_000, 20, 0, false, BASE_RENDER_SLOTS), tier2_end);
         assert_eq!(target_render_slots(&mut last, &mut burst, 60_000_000, 32, 0, false, BASE_RENDER_SLOTS), full_end);
 
-        // Verify exact per-slot mapped backing bytes for Base vs Ext slots.
+        // Verify exact per-slot mapped backing bytes for compact Base vs Ext slots.
         let mut o_base = Objects::new();
         g16::slots::PassSlot::new(&mut o_base, 0, 1, &crate::g16::object::test_cmds((0) as u64), 0).unwrap();
         let base_slot_bytes: usize = o_base.objects.iter().map(|obj| obj.mapped).sum();
         // Microsequences and barrier records are the device-lifetime records of the index.
-        assert_eq!(base_slot_bytes, (16 * 1024 + 8 * 1024 + 448) * 1024);
+        assert_eq!(base_slot_bytes, (1024 + 512 + 448) * 1024);
         let mut o_ext = Objects::new();
         g16::slots::PassSlot::new(&mut o_ext, 2, 1, &crate::g16::object::test_cmds((2) as u64), 0).unwrap();
         let ext_slot_bytes: usize = o_ext.objects.iter().map(|obj| obj.mapped).sum();
-        assert_eq!(ext_slot_bytes, (2 * 1024 + 1024 + 448) * 1024);
+        assert_eq!(ext_slot_bytes, (1024 + 512 + 448) * 1024);
         // Each index's device-lifetime records: two work image pages, two microsequence pages
         // and one barrier page.
         let indices = crate::g16::object::PASS_CMDS.with(|p| p.borrow().len());
@@ -3332,12 +3348,12 @@ pub mod g16 {
             .with(|p| p.borrow().as_ref().unwrap().objects.iter().map(|obj| obj.mapped).sum());
         assert_eq!((indices, device_bytes), (2, 2 * 5 * 16 * 1024));
         // Cumulative extension backing across the 4 demand-grown tiers:
-        // Tier 0 (6 ext): 20.625 MiB, Tier 1 (16 ext): 55.00 MiB,
-        // Tier 2 (30 ext): 103.125 MiB, Tier 3 (46 ext): 158.125 MiB.
-        assert_eq!((tier0_end - BASE_RENDER_SLOTS) * ext_slot_bytes, 21_120 * 1024);
-        assert_eq!((tier1_end - BASE_RENDER_SLOTS) * ext_slot_bytes, 56_320 * 1024);
-        assert_eq!((tier2_end - BASE_RENDER_SLOTS) * ext_slot_bytes, 105_600 * 1024);
-        assert_eq!((full_end - BASE_RENDER_SLOTS) * ext_slot_bytes, 161_920 * 1024);
+        // Tier 0 (6 ext): 11.625 MiB, Tier 1 (16 ext): 31.00 MiB,
+        // Tier 2 (30 ext): 58.125 MiB, Tier 3 (46 ext): 89.125 MiB.
+        assert_eq!((tier0_end - BASE_RENDER_SLOTS) * ext_slot_bytes, 11_904 * 1024);
+        assert_eq!((tier1_end - BASE_RENDER_SLOTS) * ext_slot_bytes, 31_744 * 1024);
+        assert_eq!((tier2_end - BASE_RENDER_SLOTS) * ext_slot_bytes, 59_520 * 1024);
+        assert_eq!((full_end - BASE_RENDER_SLOTS) * ext_slot_bytes, 91_264 * 1024);
     }
 
     #[test]fn base_compute_quarantine_expands_fresh_vm_and_recovers_displacement(){
@@ -4235,7 +4251,8 @@ pub mod g16 {
         let dev_limit = 7465 * MIB * 67 / 100;
         let client_limit = 7465 * MIB / 2;
         let fw_va_total = 4088 * MIB;
-        let base_render_arena = 177 * MIB;
+        // Compact base RenderArena: 3.9 MiB base slots + 16 MiB PB heap + 64 MiB base UMA.
+        let base_render_arena = 84 * MIB;
         let user_bos_per_proc = 20 * MIB;
 
         // Test both simultaneous arrival (batch=16) and worst-case staggered arrival (8+8).
@@ -4300,7 +4317,7 @@ pub mod g16 {
                         }
                         for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
                             if !pb_heap_ext_eligible(single_slots[i], idx, *active_vms, false)
-                                || slots[i] < EXT_RENDER_TIERS[idx].1
+                                || slots[i] < EXT_RENDER_TIERS[idx + 1].1
                             {
                                 break;
                             }
@@ -4336,7 +4353,7 @@ pub mod g16 {
             // Under simultaneous 16-VM single-pass load, zero PB heap extensions are allocated
             // and the full 25% device memory reserve remains free for user GEM_CREATE.
             if first_batch == 16 {
-                assert!(pb_ext.iter().all(|p| !p[0] && !p[1]));
+                assert!(pb_ext.iter().all(|p| p.iter().all(|&b| !b)));
                 assert!(dev_limit - dev_used >= optional_ext_mem_reserve(dev_limit));
             }
         }
@@ -4354,10 +4371,10 @@ pub mod g16 {
         let fw_va_total = 4088 * MIB;
 
         // Single heavy 3D game on 8 GB (with 1.5 GiB textures + compositor) gets all 4 render
-        // extension tiers (48 slots) and both PB heap extension tiers (256 MiB).
-        let mut dev_used = 378 * MIB + 177 * MIB + 1536 * MIB;
-        let mut client_used = 177 * MIB + 1536 * MIB;
-        let mut fw_va_used = 220 * MIB + 177 * MIB;
+        // extension tiers (48 slots) and all 3 PB heap extension tiers (64/128/256 MiB).
+        let mut dev_used = 378 * MIB + 84 * MIB + 1536 * MIB;
+        let mut client_used = 84 * MIB + 1536 * MIB;
+        let mut fw_va_used = 220 * MIB + 84 * MIB;
         for &(start, end) in &EXT_RENDER_TIERS {
             let (mem_b, va_b) = render_ext_tier_bytes(end - start);
             let hr = crate::memacct::Headroom {
@@ -4370,7 +4387,7 @@ pub mod g16 {
             fw_va_used += va_b;
         }
         for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
-            assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[idx].1, idx, 2, true));
+            assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[idx + 1].1, idx, 2, true));
             let (mem_b, va_b) = pb_heap_ext_tier_bytes(end - start);
             let hr = crate::memacct::Headroom {
                 device: Some((dev_limit - dev_used, dev_limit)),
@@ -4381,11 +4398,14 @@ pub mod g16 {
             client_used += mem_b;
             fw_va_used += va_b;
         }
-        // Single-pass TVB benchmark at low concurrency (2 VMs) remains eligible for PB Tier 0.
-        assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 2, false));
-        // Multi-VM (8+ VMs) single-pass light render is NOT eligible, while multi-pass IS eligible.
+        // Shallow desktop Tier 0 bursts stay on the 16 MiB base PB heap even at low concurrency.
+        assert!(!pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 2, false));
         assert!(!pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 8, false));
-        assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 8, true));
+        // Deeper Tier 1+ single-VM workloads expand PB Tier 0 at low concurrency; under 8+ VMs
+        // require genuine multi-pass/deep-pipeline demand.
+        assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[1].1, 0, 2, false));
+        assert!(!pb_heap_ext_eligible(EXT_RENDER_TIERS[1].1, 0, 8, false));
+        assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[1].1, 0, 8, true));
         // Tight FW_ALLOC refuses optional tiers while preserving the 512 MiB reserve.
         let (t0_mem, t0_va) = render_ext_tier_bytes(EXT_RENDER_TIERS[0].1 - EXT_RENDER_TIERS[0].0);
         assert!(!optional_ext_admitted(crate::memacct::Headroom::default(), 520 * MIB, t0_mem, t0_va));
@@ -7299,6 +7319,7 @@ for placeholder, source_text, declaration in (
     ('__TAKE_STANDBY_FOR__', resources_source, 'fn take_standby_for('),
     ('__RELEASE_RESERVED__', resources_source, 'fn release_reserved('),
     ('__RELEASE_RENDER_PASSES__', resources_source, 'fn release_render_passes('),
+    ('__RELEASE_COMPUTE_JOBS__', resources_source, 'fn release_compute_jobs('),
     ('__RENDERS_UNPUBLISHED__', resources_source, 'pub(crate) fn renders_unpublished('),
     ('__PREPARED__', resources_source, 'pub(crate) struct Prepared {'),
     ('__DROP_PREPARED__', resources_source, 'impl Drop for Prepared'),
@@ -7694,15 +7715,22 @@ mod render_scs {
         for i in 0..z::RENDER_SLOTS as u64 {
             let mut o = Objects::new();
             let pass = PassSlot::new(&mut o, i, 1, &test_cmds(i), 0).unwrap();
-            let (stride, tpc, tilemap) = if i < 2 { (32, 16, 8) } else { (8, 2, 1) };
+            let stride = if i < 2 { 32 } else { 8 };
             let slot = c::pass_base(i)..c::pass_base(i + 1);
             assert_eq!(slot.end - slot.start, stride << 20);
             assert_eq!(
-                (pass.tpc.size, pass.tilemap.size),
-                (tpc << 20, tilemap << 20)
+                (pass.tpc.size as u64, pass.tilemap.size as u64),
+                (c::TPC_SLOT_SIZE, c::TILEMAP_SLOT_SIZE)
             );
             let mut records = objects(&o);
             assert_eq!(records.len(), 10);
+            if i < 2 {
+                // Canonical full-size TPC / tilemap spans reserved for lazy LargePassBuffers
+                // promotion must remain completely disjoint from the compact tail buffers.
+                let off = c::pass_off(i);
+                records.push(c::TPC + off..c::TPC + off + c::TPC_SIZE);
+                records.push(c::pass_tilemap(i)..c::pass_tilemap(i) + c::TILEMAP_SIZE);
+            }
             // The work pages are hints for dynamic lower aliases. Reserve them here too.
             records.push(c::FS_WORK_PAGE + c::pass_off(i)..c::FS_WORK_PAGE + c::pass_off(i) + PAGE);
             records.push(c::TA_WORK_PAGE + c::pass_off(i)..c::TA_WORK_PAGE + c::pass_off(i) + PAGE);

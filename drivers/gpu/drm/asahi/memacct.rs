@@ -92,6 +92,7 @@ unsafe extern "C" {
     fn asahi_memcg_put(memcg: *mut c_void);
     fn asahi_memcg_enter(memcg: *mut c_void) -> *mut c_void;
     fn asahi_memcg_leave(old: *mut c_void);
+    fn asahi_gpu_memstat_add(pages: isize);
 }
 
 use crate::module_parameters;
@@ -863,6 +864,8 @@ impl Charge {
 
     /// Counts `bytes` more as held (`held`) or as no longer held.
     fn apply(&self, bytes: u64, held: bool) {
+        let pages = isize::try_from(bytes / PAGE_SIZE as u64).unwrap_or(isize::MAX);
+        let page_delta = if held { pages } else { -pages };
         match &self.kind {
             Kind::None => {}
             Kind::Kernel(ledger) => {
@@ -871,6 +874,8 @@ impl Charge {
                 } else {
                     sub(&ledger.kernel_resident, bytes);
                 }
+                // SAFETY: Updates global NR_GPU_ACTIVE vmstat counter for resident GPU pages.
+                unsafe { asahi_gpu_memstat_add(page_delta) };
             }
             Kind::User { commit, mm } => {
                 if held {
@@ -883,9 +888,10 @@ impl Charge {
                     sub(&commit.client.resident, bytes);
                     sub(&commit.ledger.user_resident, bytes);
                 }
+                // SAFETY: Updates global NR_GPU_ACTIVE vmstat counter for resident GPU pages.
+                unsafe { asahi_gpu_memstat_add(page_delta) };
                 if let Some(mm) = mm {
-                    let pages = isize::try_from(bytes / PAGE_SIZE as u64).unwrap_or(isize::MAX);
-                    mm.add_rss_counter(RssCounter::Shmem, if held { pages } else { -pages });
+                    mm.add_rss_counter(RssCounter::Shmem, page_delta);
                 }
             }
         }

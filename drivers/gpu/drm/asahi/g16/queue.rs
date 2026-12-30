@@ -314,6 +314,8 @@ impl Queue {
             next_pb_slot: &self.shared.next_pb_slot,
             active_render_vms: &self.shared.active_render_vms,
             compute_seeds: self.cfg.compute_seeds,
+            num_clusters: self.cfg.num_clusters,
+            gpu_generation: self.cfg.gpu_generation,
         };
         let resources = self
             .vm

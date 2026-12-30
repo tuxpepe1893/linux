@@ -123,6 +123,16 @@ static bool zswap_shrinker_enabled = IS_ENABLED(
 		CONFIG_ZSWAP_SHRINKER_DEFAULT_ON);
 module_param_named(shrinker_enabled, zswap_shrinker_enabled, bool, 0644);
 
+/*
+ * Minimum percentage of the zswap pool cap kept in RAM before the shrinker
+ * writes compressed pages back to backing swap, while uncompressed available
+ * memory remains healthy (mirroring macOS XNU's VM compressor retention).
+ * Setting 0 restores unconditional shrinker writeback.
+ */
+static unsigned int zswap_shrinker_min_pool_percent = 50;
+module_param_named(shrinker_min_pool_percent, zswap_shrinker_min_pool_percent,
+		   uint, 0644);
+
 bool zswap_is_enabled(void)
 {
 	return zswap_enabled;
@@ -1221,6 +1231,76 @@ static unsigned long zswap_shrinker_scan(struct shrinker *shrinker,
 	return shrink_ret ? shrink_ret : SHRINK_STOP;
 }
 
+#define ZSWAP_SHRINKER_SCALE_PPM 1000000UL
+
+static unsigned long zswap_shrinker_excess_ppm(unsigned long backing,
+					       unsigned long min_pages)
+{
+	if (backing <= min_pages)
+		return 0;
+
+	return max(1UL, mult_frac(ZSWAP_SHRINKER_SCALE_PPM,
+				  backing - min_pages, backing));
+}
+
+#ifdef CONFIG_MEMCG
+static unsigned long zswap_shrinker_memcg_excess_ppm(struct mem_cgroup *memcg,
+						     unsigned int min_pct,
+						     bool *low_headroom)
+{
+	unsigned long excess_ppm = 0;
+	struct mem_cgroup *cur;
+
+	if (mem_cgroup_disabled() || !memcg)
+		return 0;
+
+	for (cur = memcg; cur && !mem_cgroup_is_root(cur);
+	     cur = parent_mem_cgroup(cur)) {
+		unsigned long cg_zswap_max = READ_ONCE(cur->zswap_max);
+		unsigned long mem_max = READ_ONCE(cur->memory.max);
+		unsigned long cg_cap = PAGE_COUNTER_MAX;
+
+		if (cg_zswap_max != PAGE_COUNTER_MAX)
+			cg_cap = min(cg_cap, cg_zswap_max);
+		if (mem_max != PAGE_COUNTER_MAX) {
+			unsigned long mem_usage =
+				page_counter_read(&cur->memory);
+			unsigned long scaled = mult_frac(mem_max,
+							 zswap_max_pool_percent,
+							 100);
+
+			cg_cap = min(cg_cap, scaled);
+			if (mem_usage >= mem_max ||
+			    mem_max - mem_usage < mem_max / 10) {
+				*low_headroom = true;
+				return ZSWAP_SHRINKER_SCALE_PPM;
+			}
+		}
+		if (cg_cap != PAGE_COUNTER_MAX) {
+			unsigned long cg_backing;
+			unsigned long cg_min = mult_frac(cg_cap, min_pct, 100);
+
+			if (cur != memcg)
+				mem_cgroup_flush_stats_ratelimited(cur);
+			cg_backing = memcg_page_state(cur, MEMCG_ZSWAP_B) >>
+				     PAGE_SHIFT;
+			excess_ppm = max(excess_ppm,
+					 zswap_shrinker_excess_ppm(cg_backing,
+								   cg_min));
+		}
+	}
+
+	return excess_ppm;
+}
+#else
+static unsigned long zswap_shrinker_memcg_excess_ppm(struct mem_cgroup *memcg,
+						     unsigned int min_pct,
+						     bool *low_headroom)
+{
+	return 0;
+}
+#endif
+
 static unsigned long zswap_shrinker_count(struct shrinker *shrinker,
 		struct shrink_control *sc)
 {
@@ -1229,7 +1309,7 @@ static unsigned long zswap_shrinker_count(struct shrinker *shrinker,
 	atomic_long_t *nr_disk_swapins =
 		&lruvec->zswap_lruvec_state.nr_disk_swapins;
 	unsigned long nr_backing, nr_stored, nr_freeable, nr_disk_swapins_cur,
-		nr_remain;
+		nr_remain, scale_ppm = ZSWAP_SHRINKER_SCALE_PPM;
 
 	if (!zswap_shrinker_enabled || !mem_cgroup_zswap_writeback_enabled(memcg))
 		return 0;
@@ -1262,6 +1342,37 @@ static unsigned long zswap_shrinker_count(struct shrinker *shrinker,
 	if (!nr_stored)
 		return 0;
 
+	/*
+	 * Keep compressed pages in fast RAM while both the global pool and
+	 * any bounded ancestor cgroup stay within their protected floor and
+	 * uncompressed available memory is healthy, avoiding unnecessary NVMe
+	 * writeback and SwapCache churn during routine kswapd passes. Bypass
+	 * the floor when system or cgroup uncompressed headroom drops below
+	 * 10% so cold entries can spill to backing swap before OOM.
+	 */
+	if (zswap_shrinker_min_pool_percent) {
+		unsigned int min_pct = min(zswap_shrinker_min_pool_percent,
+					   100U);
+		unsigned long avail_pages = max(0L, si_mem_available());
+		unsigned long low_avail_pages = totalram_pages() / 10;
+		bool low_headroom = avail_pages < low_avail_pages;
+		unsigned long global_backing = zswap_total_pages();
+		unsigned long global_min = mult_frac(zswap_max_pages(),
+						     min_pct, 100);
+		unsigned long excess_ppm;
+
+		excess_ppm = zswap_shrinker_excess_ppm(global_backing,
+						       global_min);
+		excess_ppm = max(excess_ppm,
+				 zswap_shrinker_memcg_excess_ppm(memcg, min_pct,
+								 &low_headroom));
+		if (!low_headroom) {
+			if (!excess_ppm)
+				return 0;
+			scale_ppm = excess_ppm;
+		}
+	}
+
 	nr_freeable = list_lru_shrink_count(&zswap_list_lru, sc);
 	if (!nr_freeable)
 		return 0;
@@ -1283,6 +1394,13 @@ static unsigned long zswap_shrinker_count(struct shrinker *shrinker,
 	nr_freeable -= nr_disk_swapins_cur - nr_remain;
 	if (!nr_freeable)
 		return 0;
+
+	if (scale_ppm < ZSWAP_SHRINKER_SCALE_PPM) {
+		nr_freeable = mult_frac(nr_freeable, scale_ppm,
+					ZSWAP_SHRINKER_SCALE_PPM);
+		if (!nr_freeable)
+			return 0;
+	}
 
 	/*
 	 * Scale the number of freeable pages by the memory saving factor.
