@@ -90,6 +90,9 @@ static int macsmc_test_init(struct kunit *test)
 	if (!ctx)
 		return -ENOMEM;
 	mutex_init(&ctx->smc.mutex);
+	spin_lock_init(&ctx->smc.lock);
+	spin_lock_init(&ctx->smc.rx_lock);
+	init_completion(&ctx->smc.cmd_done);
 	ctx->smc.shmem.iomem = (void __iomem *)ctx->shmem;
 	ctx->smc.key_count = 3;
 	ctx->smc.boot_stage = APPLE_SMC_INITIALIZED;
@@ -867,6 +870,241 @@ static void macsmc_write_refused_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, slow->out, 0U);
 	KUNIT_EXPECT_EQ(test, slow->in, 1U);
 	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), 0U);
+}
+
+struct macsmc_test_scripted {
+	struct apple_smc *smc;
+	u64 sent[32];
+	u32 sent_sram[32];
+	unsigned int sent_count;
+	u64 rx_queue[32];
+	u32 poll_sram[8];
+	unsigned int rx_in, rx_out;
+	int send_ret;
+	bool auto_reply_atomic;
+	bool deliver_on_poll;
+};
+
+static struct macsmc_test_scripted *macsmc_test_scripted(void)
+{
+	return kunit_get_current_test()->priv;
+}
+
+static int macsmc_test_scripted_send(struct apple_smc *smc, u64 msg)
+{
+	struct macsmc_test_scripted *sc = macsmc_test_scripted();
+
+	if (sc->send_ret) {
+		int ret = sc->send_ret;
+
+		sc->send_ret = 0;
+		return ret;
+	}
+	if (sc->sent_count < ARRAY_SIZE(sc->sent)) {
+		sc->sent[sc->sent_count] = msg;
+		sc->sent_sram[sc->sent_count] =
+			get_unaligned((u32 *)(__force void *)smc->shmem.iomem);
+		sc->sent_count++;
+	}
+	return 0;
+}
+
+static void macsmc_test_scripted_poll(struct apple_smc *smc)
+{
+	struct macsmc_test_scripted *sc = macsmc_test_scripted();
+
+	if (!sc->deliver_on_poll || sc->rx_out >= sc->rx_in)
+		return;
+	apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT, sc->rx_queue[sc->rx_out++]);
+}
+
+static int macsmc_test_scripted_send_atomic(struct apple_smc *smc, u64 msg)
+{
+	struct macsmc_test_scripted *sc = macsmc_test_scripted();
+
+	if (sc->sent_count < ARRAY_SIZE(sc->sent)) {
+		sc->sent[sc->sent_count] = msg;
+		sc->sent_sram[sc->sent_count] =
+			get_unaligned((u32 *)(__force void *)smc->shmem.iomem);
+		sc->sent_count++;
+	}
+	if (sc->auto_reply_atomic && sc->rx_in < ARRAY_SIZE(sc->rx_queue))
+		sc->rx_queue[sc->rx_in++] =
+			FIELD_PREP(SMC_ID, FIELD_GET(SMC_ID, msg)) |
+			FIELD_PREP(SMC_SIZE, 0);
+	return 0;
+}
+
+static int macsmc_test_scripted_poll_atomic(struct apple_smc *smc)
+{
+	struct macsmc_test_scripted *sc = macsmc_test_scripted();
+
+	if (sc->rx_out < ARRAY_SIZE(sc->poll_sram))
+		sc->poll_sram[sc->rx_out] =
+			get_unaligned((u32 *)(__force void *)smc->shmem.iomem);
+	if (sc->rx_out < sc->rx_in)
+		apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT,
+					   sc->rx_queue[sc->rx_out++]);
+	return 0;
+}
+
+static struct macsmc_test_scripted *macsmc_test_scripted_start(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct macsmc_test_scripted *sc;
+	struct apple_smc *smc = &ctx->smc;
+
+	macsmc_test_attach_dev(test, ctx);
+	sc = kunit_kzalloc(test, sizeof(*sc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sc);
+	sc->smc = smc;
+	test->priv = sc;
+
+	smc->boot_stage = APPLE_SMC_INITIALIZED;
+	smc->polled_count = 1;
+	kunit_deactivate_static_stub(test, apple_smc_cmd_locked);
+	kunit_activate_static_stub(test, apple_smc_send, macsmc_test_scripted_send);
+	kunit_activate_static_stub(test, apple_smc_poll, macsmc_test_scripted_poll);
+	kunit_activate_static_stub(test, apple_smc_send_atomic,
+				   macsmc_test_scripted_send_atomic);
+	kunit_activate_static_stub(test, apple_smc_poll_atomic,
+				   macsmc_test_scripted_poll_atomic);
+	return sc;
+}
+
+/*
+ * Entering atomic mode must transfer ownership of a still-unresolved command
+ * without losing a late reply that already arrived before the transition.
+ */
+static void macsmc_atomic_late_reply_handoff_test(struct kunit *test)
+{
+	struct macsmc_test_scripted *sc = macsmc_test_scripted_start(test);
+	struct apple_smc *smc = sc->smc;
+	u16 val = 0;
+	unsigned int first_id;
+
+	/* Part 1: late reply arrives BEFORE apple_smc_enter_atomic() hands off. */
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x1111, &val), -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, sc->sent_count, 1U);
+	first_id = FIELD_GET(SMC_ID, sc->sent[0]);
+	KUNIT_EXPECT_TRUE(test, apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT,
+			  FIELD_PREP(SMC_ID, first_id) | FIELD_PREP(SMC_SIZE, 2)));
+
+	/* Fail NTAP send so no new command is pending at atomic-mode entry. */
+	sc->send_ret = -ENOSPC;
+	KUNIT_EXPECT_EQ(test, apple_smc_enter_atomic(smc), 0);
+	KUNIT_EXPECT_TRUE(test, smc->atomic_mode);
+	KUNIT_EXPECT_FALSE(test, smc->atomic_pending);
+
+	sc->auto_reply_atomic = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), 0x11223344), 0);
+	KUNIT_EXPECT_EQ(test, sc->sent_count, 2U);
+	KUNIT_EXPECT_EQ(test, sc->sent_sram[1], 0x11223344U);
+
+	/* Part 2: late reply has NOT arrived yet when entering atomic mode. */
+	smc->atomic_mode = false;
+	sc->auto_reply_atomic = false;
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x2222, &val), -ETIMEDOUT);
+	first_id = FIELD_GET(SMC_ID, sc->sent[sc->sent_count - 1]);
+	/* NTAP cannot overwrite SRAM while the earlier read is still unresolved. */
+	KUNIT_EXPECT_EQ(test, apple_smc_enter_atomic(smc), 0);
+	KUNIT_EXPECT_TRUE(test, smc->atomic_mode);
+	KUNIT_EXPECT_TRUE(test, smc->atomic_pending);
+
+	/* Queue the earlier command's late reply; atomic write must drain it first. */
+	sc->rx_queue[sc->rx_in++] = FIELD_PREP(SMC_ID, first_id) | FIELD_PREP(SMC_SIZE, 2);
+	sc->auto_reply_atomic = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), 0x55667788), 0);
+	KUNIT_EXPECT_FALSE(test, smc->atomic_pending);
+	KUNIT_EXPECT_EQ(test, sc->sent_sram[sc->sent_count - 1], 0x55667788U);
+}
+
+/*
+ * Mismatched/stale reply IDs during atomic polling must neither release SRAM
+ * ownership nor clobber cmd_ret; only the matching ID resolves the transaction.
+ */
+static void macsmc_atomic_mismatched_id_test(struct kunit *test)
+{
+	struct macsmc_test_scripted *sc = macsmc_test_scripted_start(test);
+	struct apple_smc *smc = sc->smc;
+	u32 *sram = (__force u32 *)smc->shmem.iomem;
+	unsigned int prev_id = 3;
+	unsigned int next_id = (prev_id + 1) & 0xf;
+
+	/* Seed an earlier timed-out command (ID 3) that still owns SRAM. */
+	put_unaligned(0xdeadbeefU, sram);
+	scoped_guard(spinlock_irqsave, &smc->rx_lock) {
+		smc->msg_id = prev_id;
+		smc->oldest_id = prev_id;
+		smc->expected_id = prev_id;
+		smc->outstanding_ids = BIT(prev_id);
+		smc->atomic_mode = true;
+		smc->atomic_pending = true;
+	}
+
+	/*
+	 * Poll 1: stale ID 9 must be ignored without clearing atomic_pending or
+	 * touching SRAM.
+	 * Poll 2: matching ID 3 retires the earlier command so ID 4 can proceed.
+	 * Poll 3: stale ID 3 (with error result) during ID 4 must be ignored.
+	 * Poll 4: matching ID 4 completes the atomic write cleanly.
+	 */
+	sc->rx_queue[sc->rx_in++] = FIELD_PREP(SMC_ID, 9) | FIELD_PREP(SMC_RESULT, 0x84);
+	sc->rx_queue[sc->rx_in++] = FIELD_PREP(SMC_ID, prev_id) | FIELD_PREP(SMC_SIZE, 0);
+	sc->rx_queue[sc->rx_in++] = FIELD_PREP(SMC_ID, prev_id) | FIELD_PREP(SMC_RESULT, 0x84);
+	sc->rx_queue[sc->rx_in++] = FIELD_PREP(SMC_ID, next_id) | FIELD_PREP(SMC_SIZE, 0);
+
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), 0xcafebabe), 0);
+	KUNIT_EXPECT_EQ(test, sc->rx_out, 4U);
+	KUNIT_EXPECT_EQ(test, sc->poll_sram[0], 0xdeadbeefU);
+	KUNIT_EXPECT_EQ(test, sc->poll_sram[1], 0xdeadbeefU);
+	KUNIT_EXPECT_EQ(test, sc->poll_sram[2], 0xcafebabeU);
+	KUNIT_EXPECT_EQ(test, sc->sent_count, 1U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(SMC_ID, sc->sent[0]), (u64)next_id);
+	KUNIT_EXPECT_EQ(test, sc->sent_sram[0], 0xcafebabeU);
+	KUNIT_EXPECT_FALSE(test, smc->atomic_pending);
+	KUNIT_EXPECT_EQ(test, smc->outstanding_ids, 0);
+}
+
+/*
+ * After 16 unresolved ordinary commands fill all 4-bit IDs (0..15), a 17th
+ * command must not wrap around and reuse an unresolved ID. Once the oldest ID
+ * retires, reuse succeeds and ignores stale replies from older commands.
+ */
+static void macsmc_id_wraparound_test(struct kunit *test)
+{
+	struct macsmc_test_scripted *sc = macsmc_test_scripted_start(test);
+	struct apple_smc *smc = sc->smc;
+	u16 val = 0;
+	unsigned int i;
+
+	for (i = 0; i < 16; i++)
+		KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x1000 + i, &val), -ETIMEDOUT);
+
+	KUNIT_ASSERT_EQ(test, sc->sent_count, 16U);
+	KUNIT_EXPECT_EQ(test, smc->outstanding_ids, 0xffff);
+
+	/* 17th command would reuse ID 1, still unresolved: must fail -EBUSY without sending. */
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x9999, &val), -EBUSY);
+	KUNIT_EXPECT_EQ(test, sc->sent_count, 16U);
+
+	/*
+	 * Deliver late reply for ID 1 (freeing ID 1 for reuse), then a stale
+	 * late reply for ID 2, then the real reply for the new ID 1 command.
+	 */
+	sc->rx_queue[sc->rx_in++] = FIELD_PREP(SMC_ID, 1) | FIELD_PREP(SMC_SIZE, 2) |
+				    FIELD_PREP(SMC_DATA, 0x1000);
+	sc->rx_queue[sc->rx_in++] = FIELD_PREP(SMC_ID, 2) | FIELD_PREP(SMC_SIZE, 2) |
+				    FIELD_PREP(SMC_DATA, 0x1001);
+	sc->rx_queue[sc->rx_in++] = FIELD_PREP(SMC_ID, 1) | FIELD_PREP(SMC_SIZE, 2) |
+				    FIELD_PREP(SMC_DATA, 0x9999);
+	sc->deliver_on_poll = true;
+
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x9999, &val), 0);
+	KUNIT_EXPECT_EQ(test, sc->sent_count, 17U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(SMC_ID, sc->sent[16]), 1ULL);
+	KUNIT_EXPECT_EQ(test, val, 0x9999);
+	KUNIT_EXPECT_EQ(test, smc->outstanding_ids, 0);
 }
 
 static void macsmc_wktp_probe_test(struct kunit *test)
@@ -2280,6 +2518,9 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE_PARAM(macsmc_write_after_failed_send_test, macsmc_reply_gen_params),
 	KUNIT_CASE_PARAM(macsmc_write_after_forgotten_reply_test, macsmc_reply_gen_params),
 	KUNIT_CASE_PARAM(macsmc_write_refused_test, macsmc_reply_gen_params),
+	KUNIT_CASE(macsmc_atomic_late_reply_handoff_test),
+	KUNIT_CASE(macsmc_atomic_mismatched_id_test),
+	KUNIT_CASE(macsmc_id_wraparound_test),
 	KUNIT_CASE(macsmc_wktp_probe_test),
 	KUNIT_CASE(macsmc_wktp_full_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),

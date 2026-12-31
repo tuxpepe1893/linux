@@ -52,6 +52,12 @@
 #define APPLE_PMP_GOVERNOR_NS	100000000ULL
 #define APPLE_PMP_POWER_POLL_MS		500
 
+enum apple_pmp_pressure_state {
+	APPLE_PMP_PRESSURE_UNVALIDATED = 0,
+	APPLE_PMP_PRESSURE_PRESENT,
+	APPLE_PMP_PRESSURE_UNSUPPORTED,
+};
+
 struct apple_pmp_cluster {
 	struct cpufreq_policy *policy; /* NULL once cpufreq gave the cluster up */
 	struct thermal_cooling_device *cdev;
@@ -74,7 +80,9 @@ static struct {
 	unsigned int rail_mw[3];
 	u64 validated_smc_gen;
 	smc_key pressure_key;
-	bool pressure_valid;
+	enum apple_pmp_pressure_state pressure_state;
+	unsigned int pressure_failures;
+	unsigned int pressure_retry_skip;
 	int power_error;
 	u64 gpu_epoch;
 	bool gpu_published;
@@ -141,6 +149,79 @@ static const smc_key apple_pmp_power_keys[] = {
 	SMC_KEY(PP0b), SMC_KEY(PPbb), SMC_KEY(PP1b),
 };
 
+static void apple_pmp_pressure_reset(void)
+{
+	pmp_thermal.pressure_state = APPLE_PMP_PRESSURE_UNVALIDATED;
+	pmp_thermal.pressure_failures = 0;
+	pmp_thermal.pressure_retry_skip = 0;
+}
+
+static void apple_pmp_power_read_pressure(struct apple_smc *smc, int *pressure)
+{
+	/*
+	 * Validate optional chassis thermal pressure key (mTPL) metadata
+	 * independently of individual sample reads. Cache unsupported only on
+	 * positively identified key absence (-ENOENT) or a successful metadata
+	 * response with incompatible size/type/flags. Leave ambiguous errors
+	 * (-EIO, -EINVAL, -ETIMEDOUT, -EBUSY, -EAGAIN, etc.) retryable with
+	 * bounded backoff after immediate retries.
+	 */
+	if (pmp_thermal.pressure_key &&
+	    pmp_thermal.pressure_state == APPLE_PMP_PRESSURE_UNVALIDATED) {
+		if (pmp_thermal.pressure_retry_skip) {
+			pmp_thermal.pressure_retry_skip--;
+		} else {
+			struct apple_smc_key_info info;
+			int pret;
+
+			pret = apple_smc_get_key_info(smc,
+						      pmp_thermal.pressure_key,
+						      &info);
+			if (pret >= 0) {
+				pmp_thermal.pressure_failures = 0;
+				pmp_thermal.pressure_retry_skip = 0;
+				if (info.size == sizeof(s32) &&
+				    info.type_code == __SMC_KEY('s', 'i', '3', '2') &&
+				    (info.flags & APPLE_SMC_READABLE))
+					pmp_thermal.pressure_state =
+						APPLE_PMP_PRESSURE_PRESENT;
+				else
+					pmp_thermal.pressure_state =
+						APPLE_PMP_PRESSURE_UNSUPPORTED;
+			} else if (pret == -ENOENT) {
+				pmp_thermal.pressure_failures = 0;
+				pmp_thermal.pressure_retry_skip = 0;
+				pmp_thermal.pressure_state =
+					APPLE_PMP_PRESSURE_UNSUPPORTED;
+			} else {
+				if (pmp_thermal.pressure_failures < 8)
+					pmp_thermal.pressure_failures++;
+				if (pmp_thermal.pressure_failures > 4)
+					pmp_thermal.pressure_retry_skip =
+						BIT(pmp_thermal.pressure_failures - 5);
+			}
+		}
+	}
+	/*
+	 * Optional chassis thermal pressure level (mTPL); transient sample
+	 * read failures return APPLE_PMP_PRESSURE_NONE for this poll only
+	 * without invalidating key metadata.
+	 */
+	if (pmp_thermal.pressure_state == APPLE_PMP_PRESSURE_PRESENT) {
+		__le32 raw_pressure;
+		int bytes;
+
+		bytes = apple_smc_read(smc, pmp_thermal.pressure_key,
+				       &raw_pressure, sizeof(raw_pressure));
+		if (bytes == sizeof(raw_pressure)) {
+			s32 val = (s32)le32_to_cpu(raw_pressure);
+
+			if (val >= 0)
+				*pressure = val;
+		}
+	}
+}
+
 static int apple_pmp_power_read_rails(unsigned int mw[3], int *pressure)
 {
 	struct device_node *np;
@@ -169,12 +250,12 @@ static int apple_pmp_power_read_rails(unsigned int mw[3], int *pressure)
 	smc = dev_get_drvdata(dev);
 	if (!dev->driver || !smc) {
 		pmp_thermal.validated_smc_gen = 0;
-		pmp_thermal.pressure_valid = false;
+		apple_pmp_pressure_reset();
 		goto out;
 	}
 	if (!smc->bind_gen || smc->bind_gen != pmp_thermal.validated_smc_gen) {
 		pmp_thermal.validated_smc_gen = 0;
-		pmp_thermal.pressure_valid = false;
+		apple_pmp_pressure_reset();
 		for (i = 0; i < ARRAY_SIZE(apple_pmp_power_keys); i++) {
 			struct apple_smc_key_info info;
 
@@ -190,17 +271,6 @@ static int apple_pmp_power_read_rails(unsigned int mw[3], int *pressure)
 				goto out;
 			}
 		}
-		if (pmp_thermal.pressure_key) {
-			struct apple_smc_key_info info;
-
-			if (!apple_smc_get_key_info(smc,
-						    pmp_thermal.pressure_key,
-						    &info) &&
-			    info.size == sizeof(s32) &&
-			    info.type_code == __SMC_KEY('s', 'i', '3', '2') &&
-			    (info.flags & APPLE_SMC_READABLE))
-				pmp_thermal.pressure_valid = true;
-		}
 		pmp_thermal.validated_smc_gen = smc->bind_gen;
 	}
 	for (i = 0; i < ARRAY_SIZE(apple_pmp_power_keys); i++) {
@@ -211,31 +281,18 @@ static int apple_pmp_power_read_rails(unsigned int mw[3], int *pressure)
 				       sizeof(bits));
 		if (bytes != sizeof(bits)) {
 			pmp_thermal.validated_smc_gen = 0;
-			pmp_thermal.pressure_valid = false;
+			apple_pmp_pressure_reset();
 			ret = bytes < 0 ? bytes : -EIO;
 			goto out;
 		}
 		if (!apple_pmp_power_decode(le32_to_cpu(bits), &mw[i])) {
 			pmp_thermal.validated_smc_gen = 0;
-			pmp_thermal.pressure_valid = false;
+			apple_pmp_pressure_reset();
 			ret = -ERANGE;
 			goto out;
 		}
 	}
-	/* Optional chassis thermal pressure level (mTPL); read failures are non-fatal. */
-	if (pmp_thermal.pressure_valid) {
-		__le32 raw_pressure;
-		int bytes;
-
-		bytes = apple_smc_read(smc, pmp_thermal.pressure_key,
-				       &raw_pressure, sizeof(raw_pressure));
-		if (bytes == sizeof(raw_pressure)) {
-			s32 val = (s32)le32_to_cpu(raw_pressure);
-
-			if (val >= 0)
-				*pressure = val;
-		}
-	}
+	apple_pmp_power_read_pressure(smc, pressure);
 	ret = 0;
 out:
 	device_unlock(dev);
@@ -760,7 +817,7 @@ static void apple_pmp_power_work(struct work_struct *work)
 	 */
 	if (!ret && !mw[0] && !mw[1]) {
 		pmp_thermal.validated_smc_gen = 0;
-		pmp_thermal.pressure_valid = false;
+		apple_pmp_pressure_reset();
 		pressure = APPLE_PMP_PRESSURE_NONE;
 		zero = true;
 		ret = -ENODATA;
@@ -862,7 +919,11 @@ static void apple_pmp_power_work(struct work_struct *work)
 	}
 	if (p->level[0] != prev_p || p->level[1] != prev_e ||
 	    pressure >= APPLE_PMP_PRESSURE_TRAPPING) {
-		apple_pmp_guard(pmp_thermal.enabled ? pmp_thermal.guard_level : 8);
+		unsigned int target = pmp_thermal.enabled ?
+				      pmp_thermal.guard_level : 8;
+
+		if (apple_pmp_guard(target))
+			apple_pmp_guard(8);
 		if (pressure >= APPLE_PMP_PRESSURE_TRAPPING) {
 			WRITE_ONCE(pmp_thermal.fast_poll, true);
 			apple_pmp_poll_ensure_fast();
@@ -1158,7 +1219,7 @@ static void apple_pmp_thermal_cleanup(void)
 	pmp_thermal.failed_reader = NULL;
 	pmp_thermal.validated_smc_gen = 0;
 	pmp_thermal.pressure_key = 0;
-	pmp_thermal.pressure_valid = false;
+	apple_pmp_pressure_reset();
 	pmp_thermal.gpu_published = false;
 	pmp_thermal.sleep_paused_ns = 0;
 	pmp_thermal.setup_paused = false;
@@ -1369,7 +1430,7 @@ static int apple_pmp_thermal_setup(void)
 		pmp_thermal.clusters[i].policy = policies[i];
 	unbudgeted = apple_pmp_unbudgeted();
 	pmp_thermal.pressure_key = apple_pmp_pressure_key();
-	pmp_thermal.pressure_valid = false;
+	apple_pmp_pressure_reset();
 	trips = unbudgeted ? apple_pmp_trips : apple_pmp_trips_fanless;
 	n_trips = unbudgeted ? ARRAY_SIZE(apple_pmp_trips) : ARRAY_SIZE(apple_pmp_trips_fanless);
 
@@ -1502,7 +1563,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	pmp_thermal.sensors = sensors;
 	pmp_thermal.validated_smc_gen = 0;
 	pmp_thermal.pressure_key = 0;
-	pmp_thermal.pressure_valid = false;
+	apple_pmp_pressure_reset();
 	pmp_thermal.gpu_published = false;
 	pmp_thermal.setup_paused = false;
 	pmp_thermal.sleep_paused_ns = 0;

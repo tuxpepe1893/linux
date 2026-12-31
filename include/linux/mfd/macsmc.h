@@ -100,12 +100,18 @@ struct apple_smc_wake_reason;
  * @sram_base: SRAM base address
  * @shmem: RTKit shared memory structure for SRAM
  * @msg_id: Current message id for commands, will be incremented for each command
+ * @outstanding_ids: Bitmap of unresolved 4-bit command IDs on the ordinary/atomic lane
+ * @oldest_id: Oldest unresolved 4-bit command ID in FIFO order
+ * @expected_id: Command ID currently expected to complete the active/latest command
+ * @reply_ready: Matching reply for @expected_id has been latched in @cmd_ret
+ * @wake_on_progress: Wake @cmd_done when any outstanding ID resolves
  * @atomic_mode: Flag set when atomic mode is entered
  * @atomic_pending: Flag indicating pending atomic command
  * @cmd_done: Completion for command execution in non-atomic mode
  * @cmd_ret: Return value from SMC for last command
  * @mutex: Mutex for non-atomic mode
  * @lock: Spinlock for atomic mode
+ * @rx_lock: Leaf IRQ-safe spinlock synchronizing RX callbacks and reply ownership
  */
 struct apple_sleep_smc_policy;
 
@@ -199,10 +205,17 @@ struct apple_smc {
 
 	unsigned int msg_id;
 	/*
-	 * The last command timed out and still owns the shared buffer, until the reply to it or to
-	 * a later one: the SMC works through them in order. Protected by @mutex.
+	 * Ordinary and atomic reply-ownership state, synchronized with the
+	 * RTKit early RX callback under @rx_lock. @outstanding_ids tracks the
+	 * contiguous FIFO range [@oldest_id .. @expected_id] of unresolved
+	 * 4-bit command IDs so wraparound cannot alias a stale reply onto a
+	 * new command and atomic-mode entry cannot lose a late reply.
 	 */
-	bool reply_late;
+	u16 outstanding_ids;
+	u8 oldest_id;
+	u8 expected_id;
+	bool reply_ready;
+	bool wake_on_progress;
 
 	bool atomic_mode;
 	bool atomic_pending;
@@ -211,6 +224,7 @@ struct apple_smc {
 
 	struct mutex mutex;
 	spinlock_t lock;
+	spinlock_t rx_lock;
 };
 
 /**

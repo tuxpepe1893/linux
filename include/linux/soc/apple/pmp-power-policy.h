@@ -434,7 +434,8 @@ apple_pmp_power_sample_pressure(struct apple_pmp_power_policy *s,
 			s->sustainable_mw += 250;
 			if (s->sustainable_mw > APPLE_PMP_SUSTAINABLE_DEFAULT_MW)
 				s->sustainable_mw = APPLE_PMP_SUSTAINABLE_DEFAULT_MW;
-		} else if (!s->credit_mj && s->filtered_mc < target_mc - 3000 &&
+		} else if (pressure < APPLE_PMP_PRESSURE_MODERATE &&
+			   !s->credit_mj && s->filtered_mc < target_mc - 3000 &&
 			   (s->level[0] || s->level[1] || s->level[2])) {
 			s->sustainable_mw += 125;
 		}

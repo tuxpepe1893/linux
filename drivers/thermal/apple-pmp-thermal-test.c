@@ -10,6 +10,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/kobject.h>
+#include <linux/mfd/macsmc.h>
 #include <linux/platform_device.h>
 #include <linux/soc/apple/pmp-telemetry.h>
 
@@ -17,6 +18,27 @@ static u64 pmp_test_gpu_epoch_val;
 static unsigned int pmp_test_gpu_pub_level;
 static u64 pmp_test_gpu_pub_ns;
 static unsigned int pmp_test_gpu_pub_calls;
+
+static int (*pmp_test_smc_info_cb)(struct apple_smc *smc, smc_key key,
+				   struct apple_smc_key_info *info);
+static int (*pmp_test_smc_read_cb)(struct apple_smc *smc, smc_key key,
+				   void *buf, size_t size);
+
+static int pmp_test_smc_get_key_info(struct apple_smc *smc, smc_key key,
+				     struct apple_smc_key_info *info)
+{
+	if (pmp_test_smc_info_cb)
+		return pmp_test_smc_info_cb(smc, key, info);
+	return apple_smc_get_key_info(smc, key, info);
+}
+
+static int pmp_test_smc_read(struct apple_smc *smc, smc_key key,
+			     void *buf, size_t size)
+{
+	if (pmp_test_smc_read_cb)
+		return pmp_test_smc_read_cb(smc, key, buf, size);
+	return apple_smc_read(smc, key, buf, size);
+}
 
 static u64 pmp_test_gpu_epoch(const struct apple_pmp_sensor_data *data)
 {
@@ -34,6 +56,8 @@ static void pmp_test_gpu_publish(const struct apple_pmp_sensor_data *data, u64 e
 /* The PMP driver needs Rust, which these tests do not. */
 #define apple_pmp_gpu_epoch	pmp_test_gpu_epoch
 #define apple_pmp_gpu_publish	pmp_test_gpu_publish
+#define apple_smc_get_key_info	pmp_test_smc_get_key_info
+#define apple_smc_read		pmp_test_smc_read
 
 /* This copy must never bind to a real PMP. */
 #undef module_platform_driver
@@ -407,6 +431,133 @@ static void pmp_test_mtpl_trapping_and_status(struct kunit *test)
 	KUNIT_EXPECT_NOT_NULL(test, strstr(buf, "mtpl=3"));
 }
 
+static int pmp_test_mtpl_info_ret;
+static struct apple_smc_key_info pmp_test_mtpl_info;
+static unsigned int pmp_test_mtpl_info_calls;
+static int pmp_test_mtpl_read_ret;
+static s32 pmp_test_mtpl_read_val;
+static unsigned int pmp_test_mtpl_read_calls;
+
+static int pmp_test_mtpl_info_fn(struct apple_smc *smc, smc_key key,
+				 struct apple_smc_key_info *info)
+{
+	pmp_test_mtpl_info_calls++;
+	if (pmp_test_mtpl_info_ret >= 0 && info)
+		*info = pmp_test_mtpl_info;
+	return pmp_test_mtpl_info_ret;
+}
+
+static int pmp_test_mtpl_read_fn(struct apple_smc *smc, smc_key key,
+				 void *buf, size_t size)
+{
+	__le32 raw = cpu_to_le32((u32)pmp_test_mtpl_read_val);
+
+	pmp_test_mtpl_read_calls++;
+	if (pmp_test_mtpl_read_ret < 0)
+		return pmp_test_mtpl_read_ret;
+	if (size >= sizeof(raw))
+		memcpy(buf, &raw, sizeof(raw));
+	return pmp_test_mtpl_read_ret;
+}
+
+/*
+ * Transient/ambiguous SMC metadata errors (-EIO, -EINVAL) must remain
+ * retryable without changing bind_gen, and transient sample read failures
+ * must not invalidate metadata. Only -ENOENT or metadata mismatch caches
+ * UNSUPPORTED.
+ */
+static void pmp_test_mtpl_metadata_retry(struct kunit *test)
+{
+	struct apple_smc smc = {
+		.bind_gen = 1,
+		.boot_stage = APPLE_SMC_INITIALIZED,
+	};
+	int pressure;
+
+	pmp_test_smc_info_cb = pmp_test_mtpl_info_fn;
+	pmp_test_smc_read_cb = pmp_test_mtpl_read_fn;
+	pmp_test_mtpl_info_calls = 0;
+	pmp_test_mtpl_read_calls = 0;
+	pmp_test_mtpl_info = (struct apple_smc_key_info){
+		.size = sizeof(s32),
+		.type_code = __SMC_KEY('s', 'i', '3', '2'),
+		.flags = APPLE_SMC_READABLE,
+	};
+
+	/* -EIO -> success without changing bind_gen. */
+	pmp_thermal.pressure_key = SMC_KEY(mTPL);
+	apple_pmp_pressure_reset();
+	pmp_test_mtpl_info_ret = -EIO;
+	pressure = APPLE_PMP_PRESSURE_NONE;
+	apple_pmp_power_read_pressure(&smc, &pressure);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.pressure_state,
+			APPLE_PMP_PRESSURE_UNVALIDATED);
+	KUNIT_EXPECT_EQ(test, pressure, APPLE_PMP_PRESSURE_NONE);
+
+	pmp_test_mtpl_info_ret = 0;
+	pmp_test_mtpl_read_ret = sizeof(s32);
+	pmp_test_mtpl_read_val = APPLE_PMP_PRESSURE_HEAVY;
+	pressure = APPLE_PMP_PRESSURE_NONE;
+	apple_pmp_power_read_pressure(&smc, &pressure);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.pressure_state,
+			APPLE_PMP_PRESSURE_PRESENT);
+	KUNIT_EXPECT_EQ(test, pressure, APPLE_PMP_PRESSURE_HEAVY);
+
+	/* Transient sample read error preserves PRESENT and retries next poll. */
+	pmp_test_mtpl_read_ret = -ETIMEDOUT;
+	pressure = APPLE_PMP_PRESSURE_NONE;
+	apple_pmp_power_read_pressure(&smc, &pressure);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.pressure_state,
+			APPLE_PMP_PRESSURE_PRESENT);
+	KUNIT_EXPECT_EQ(test, pressure, APPLE_PMP_PRESSURE_NONE);
+
+	pmp_test_mtpl_read_ret = sizeof(s32);
+	pmp_test_mtpl_read_val = APPLE_PMP_PRESSURE_TRAPPING;
+	pressure = APPLE_PMP_PRESSURE_NONE;
+	apple_pmp_power_read_pressure(&smc, &pressure);
+	KUNIT_EXPECT_EQ(test, pressure, APPLE_PMP_PRESSURE_TRAPPING);
+
+	/* -EINVAL -> success without changing bind_gen. */
+	apple_pmp_pressure_reset();
+	pmp_test_mtpl_info_ret = -EINVAL;
+	pressure = APPLE_PMP_PRESSURE_NONE;
+	apple_pmp_power_read_pressure(&smc, &pressure);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.pressure_state,
+			APPLE_PMP_PRESSURE_UNVALIDATED);
+
+	pmp_test_mtpl_info_ret = 0;
+	pmp_test_mtpl_read_ret = sizeof(s32);
+	pmp_test_mtpl_read_val = APPLE_PMP_PRESSURE_MODERATE;
+	pressure = APPLE_PMP_PRESSURE_NONE;
+	apple_pmp_power_read_pressure(&smc, &pressure);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.pressure_state,
+			APPLE_PMP_PRESSURE_PRESENT);
+	KUNIT_EXPECT_EQ(test, pressure, APPLE_PMP_PRESSURE_MODERATE);
+
+	/* Definitive -ENOENT caches UNSUPPORTED and stops querying. */
+	apple_pmp_pressure_reset();
+	pmp_test_mtpl_info_calls = 0;
+	pmp_test_mtpl_info_ret = -ENOENT;
+	pressure = APPLE_PMP_PRESSURE_NONE;
+	apple_pmp_power_read_pressure(&smc, &pressure);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.pressure_state,
+			APPLE_PMP_PRESSURE_UNSUPPORTED);
+	apple_pmp_power_read_pressure(&smc, &pressure);
+	KUNIT_EXPECT_EQ(test, pmp_test_mtpl_info_calls, 1U);
+
+	/* Metadata type mismatch caches UNSUPPORTED. */
+	apple_pmp_pressure_reset();
+	pmp_test_mtpl_info_ret = 0;
+	pmp_test_mtpl_info.type_code = __SMC_KEY('u', 'i', '3', '2');
+	pressure = APPLE_PMP_PRESSURE_NONE;
+	apple_pmp_power_read_pressure(&smc, &pressure);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.pressure_state,
+			APPLE_PMP_PRESSURE_UNSUPPORTED);
+
+	pmp_test_smc_info_cb = NULL;
+	pmp_test_smc_read_cb = NULL;
+}
+
 static struct kunit_case pmp_test_cases[] = {
 	KUNIT_CASE(pmp_test_zero_status),
 	KUNIT_CASE(pmp_test_policy_removed),
@@ -415,6 +566,7 @@ static struct kunit_case pmp_test_cases[] = {
 	KUNIT_CASE(pmp_test_fanless_lower_limits),
 	KUNIT_CASE(pmp_test_smc_thermal_sleep_cuts_power),
 	KUNIT_CASE(pmp_test_mtpl_trapping_and_status),
+	KUNIT_CASE(pmp_test_mtpl_metadata_retry),
 	{}
 };
 
