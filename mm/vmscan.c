@@ -2843,6 +2843,16 @@ DEFINE_STATIC_KEY_ARRAY_FALSE(lru_gen_caps, NR_LRU_GEN_CAPS);
 
 static bool should_walk_mmu(void)
 {
+#ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
+	/*
+	 * Under GL2 page-table mediation, clearing AF on every PTE traps into
+	 * GL2 via unbatched cmpxchg under the PTL spinlock. Fall back to
+	 * iterate_mm_list_nowalk() + bounded lru_gen_look_around() instead of
+	 * scanning entire address spaces with unbatched hypercalls.
+	 */
+	if (arm64_pgtable_write_hooks_enabled())
+		return false;
+#endif
 	return arch_has_hw_pte_young() && get_cap(LRU_GEN_MM_WALK);
 }
 
@@ -3771,6 +3781,9 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 		return false;
 	}
 
+	bool contended = false;
+	int next_check = MIN_LRU_BATCH;
+
 	lazy_mmu_mode_enable();
 restart:
 	for (i = lru_pte_index(args->mm, start), addr = start; addr != end; i += nr, addr += nr * mm_page_size(args->mm)) {
@@ -3778,6 +3791,14 @@ restart:
 		struct folio *folio;
 		pte_t *cur_pte = pte + i;
 		pte_t ptent = ptep_get(cur_pte);
+
+		if (total >= next_check) {
+			if (spin_is_contended(ptl)) {
+				contended = true;
+				break;
+			}
+			next_check = total + MIN_LRU_BATCH;
+		}
 
 		nr = 1;
 		total++;
@@ -3819,14 +3840,18 @@ restart:
 	walk_update_folio(walk, args->vma, walk->lruvec, last, dirty);
 	last = NULL;
 
-	if (i < pte_table_bytes_mm(args->mm) / sizeof(pte_t) &&
-	    get_next_vma(pmd_mask_mm(args->mm), mm_page_size(args->mm), args, &start, &end))
-		goto restart;
+	if (!contended && i < pte_table_bytes_mm(args->mm) / sizeof(pte_t) &&
+	    get_next_vma(pmd_mask_mm(args->mm), mm_page_size(args->mm), args, &start, &end)) {
+		if (spin_is_contended(ptl))
+			contended = true;
+		else
+			goto restart;
+	}
 
 	lazy_mmu_mode_disable();
 	pte_unmap_unlock(pte, ptl);
 
-	return suitable_to_scan(total, young);
+	return contended || suitable_to_scan(total, young);
 }
 
 static void walk_pmd_range_locked(pud_t *pud, unsigned long addr, struct vm_area_struct *vma,
@@ -3915,8 +3940,8 @@ done:
 	*first = -1;
 }
 
-static void walk_pmd_range(pud_t *pud, unsigned long start, unsigned long end,
-			   struct mm_walk *args)
+static bool walk_pmd_range(pud_t *pud, unsigned long start, unsigned long end,
+			   struct mm_walk *args, unsigned long *resume_addr)
 {
 	int i;
 	pmd_t *pmd;
@@ -3946,7 +3971,7 @@ restart:
 
 		if (!pmd_present(val) || is_huge_zero_pmd(val)) {
 			walk->mm_stats[MM_LEAF_TOTAL]++;
-			continue;
+			goto check_yield;
 		}
 
 		if (pmd_trans_huge(val)) {
@@ -3957,36 +3982,54 @@ restart:
 
 			if (pfn != -1)
 				walk_pmd_range_locked(pud, addr, vma, args, bitmap, &first);
-			continue;
+			goto check_yield;
 		}
 
 		if (!walk->force_scan && should_clear_pmd_young() &&
 		    !mm_has_notifiers(args->mm)) {
 			if (!pmd_young(val))
-				continue;
+				goto check_yield;
 
 			walk_pmd_range_locked(pud, addr, vma, args, bitmap, &first);
 		}
 
 		if (!walk->force_scan && !test_bloom_filter(mm_state, walk->seq, pmd + i))
-			continue;
+			goto check_yield;
 
 		walk->mm_stats[MM_NONLEAF_FOUND]++;
 
-		if (!walk_pte_range(pmd + i, addr, next, args))
-			continue;
+		if (walk_pte_range(pmd + i, addr, next, args)) {
+			walk->mm_stats[MM_NONLEAF_ADDED]++;
 
-		walk->mm_stats[MM_NONLEAF_ADDED]++;
+			/* carry over to the next generation */
+			update_bloom_filter(mm_state, walk->seq + 1, pmd + i);
+		}
 
-		/* carry over to the next generation */
-		update_bloom_filter(mm_state, walk->seq + 1, pmd + i);
+check_yield:
+		/*
+		 * On 16K/64K kernels a single PUD spans 64 GiB or more; yield
+		 * at PMD boundaries so mmap_read_lock() and walk->batched do
+		 * not stall writers across an entire process address space.
+		 */
+		if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
+			walk_pmd_range_locked(pud, -1, vma, args, bitmap, &first);
+			*resume_addr = (addr | ~pmd_mask_mm(args->mm)) + 1;
+			return true;
+		}
 	}
 
 	walk_pmd_range_locked(pud, -1, vma, args, bitmap, &first);
 
+	if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
+		*resume_addr = end;
+		return true;
+	}
+
 	if (i < pmd_table_bytes_mm(args->mm) / sizeof(pmd_t) &&
 	    get_next_vma(pud_mask_mm(args->mm), pmd_size_mm(args->mm), args, &start, &end))
 		goto restart;
+
+	return false;
 }
 
 static int walk_pud_range(p4d_t *p4d, unsigned long start, unsigned long end,
@@ -4004,13 +4047,17 @@ static int walk_pud_range(p4d_t *p4d, unsigned long start, unsigned long end,
 restart:
 	for (i = lru_pud_index(args->mm, start), addr = start; addr != end; i++, addr = next) {
 		pud_t val = pudp_get(pud + i);
+		unsigned long resume_addr;
 
 		next = pud_addr_end_mm(args->mm, addr, end);
 
 		if (!pud_present(val) || WARN_ON_ONCE(pud_leaf(val)))
 			continue;
 
-		walk_pmd_range(pud + i, addr, next, args);
+		if (walk_pmd_range(pud + i, addr, next, args, &resume_addr)) {
+			end = resume_addr;
+			goto done;
+		}
 
 		if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
 			end = (addr | ~pud_mask_mm(args->mm)) + 1;

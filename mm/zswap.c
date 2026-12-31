@@ -1248,6 +1248,7 @@ static unsigned long zswap_shrinker_memcg_excess_ppm(struct mem_cgroup *memcg,
 						     unsigned int min_pct,
 						     bool *low_headroom)
 {
+	unsigned int max_pct = min(READ_ONCE(zswap_max_pool_percent), 100U);
 	unsigned long excess_ppm = 0;
 	struct mem_cgroup *cur;
 
@@ -1258,20 +1259,21 @@ static unsigned long zswap_shrinker_memcg_excess_ppm(struct mem_cgroup *memcg,
 	     cur = parent_mem_cgroup(cur)) {
 		unsigned long cg_zswap_max = READ_ONCE(cur->zswap_max);
 		unsigned long mem_max = READ_ONCE(cur->memory.max);
+		unsigned long mem_high = READ_ONCE(cur->memory.high);
+		unsigned long mem_limit = min(mem_max, mem_high);
 		unsigned long cg_cap = PAGE_COUNTER_MAX;
 
 		if (cg_zswap_max != PAGE_COUNTER_MAX)
 			cg_cap = min(cg_cap, cg_zswap_max);
-		if (mem_max != PAGE_COUNTER_MAX) {
+		if (mem_limit != PAGE_COUNTER_MAX) {
 			unsigned long mem_usage =
 				page_counter_read(&cur->memory);
-			unsigned long scaled = mult_frac(mem_max,
-							 zswap_max_pool_percent,
+			unsigned long scaled = mult_frac(mem_limit, max_pct,
 							 100);
 
 			cg_cap = min(cg_cap, scaled);
-			if (mem_usage >= mem_max ||
-			    mem_max - mem_usage < mem_max / 10) {
+			if (mem_usage >= mem_limit ||
+			    mem_limit - mem_usage <= mem_limit / 10) {
 				*low_headroom = true;
 				return ZSWAP_SHRINKER_SCALE_PPM;
 			}
@@ -1310,6 +1312,7 @@ static unsigned long zswap_shrinker_count(struct shrinker *shrinker,
 		&lruvec->zswap_lruvec_state.nr_disk_swapins;
 	unsigned long nr_backing, nr_stored, nr_freeable, nr_disk_swapins_cur,
 		nr_remain, scale_ppm = ZSWAP_SHRINKER_SCALE_PPM;
+	bool low_headroom = false;
 
 	if (!zswap_shrinker_enabled || !mem_cgroup_zswap_writeback_enabled(memcg))
 		return 0;
@@ -1350,27 +1353,50 @@ static unsigned long zswap_shrinker_count(struct shrinker *shrinker,
 	 * the floor when system or cgroup uncompressed headroom drops below
 	 * 10% so cold entries can spill to backing swap before OOM.
 	 */
-	if (zswap_shrinker_min_pool_percent) {
-		unsigned int min_pct = min(zswap_shrinker_min_pool_percent,
-					   100U);
-		unsigned long avail_pages = max(0L, si_mem_available());
+	if (READ_ONCE(zswap_shrinker_min_pool_percent)) {
+		unsigned int min_pct =
+			min(READ_ONCE(zswap_shrinker_min_pool_percent), 100U);
+		unsigned long avail_pages = si_mem_available();
+		unsigned long dirty = global_node_page_state(NR_FILE_DIRTY);
 		unsigned long low_avail_pages = totalram_pages() / 10;
-		bool low_headroom = avail_pages < low_avail_pages;
 		unsigned long global_backing = zswap_total_pages();
 		unsigned long global_min = mult_frac(zswap_max_pages(),
 						     min_pct, 100);
 		unsigned long excess_ppm;
+
+		/*
+		 * Discount dirty file cache that still needs I/O. NR_WRITEBACK
+		 * also counts swap writes, whose anonymous pages were never
+		 * included in si_mem_available().
+		 */
+		avail_pages -= min(avail_pages, dirty);
+		low_headroom = avail_pages < low_avail_pages;
+		if (!low_headroom) {
+			pg_data_t *pgdat = NODE_DATA(sc->nid);
+			enum zone_type highest_zoneidx = gfp_zone(sc->gfp_mask);
+			int zid;
+
+			for (zid = 0; zid <= highest_zoneidx; zid++) {
+				struct zone *zone = &pgdat->node_zones[zid];
+
+				if (!managed_zone(zone))
+					continue;
+				if (!zone_watermark_ok(zone, 0,
+						       low_wmark_pages(zone),
+						       highest_zoneidx, 0)) {
+					low_headroom = true;
+					break;
+				}
+			}
+		}
 
 		excess_ppm = zswap_shrinker_excess_ppm(global_backing,
 						       global_min);
 		excess_ppm = max(excess_ppm,
 				 zswap_shrinker_memcg_excess_ppm(memcg, min_pct,
 								 &low_headroom));
-		if (!low_headroom) {
-			if (!excess_ppm)
-				return 0;
+		if (!low_headroom)
 			scale_ppm = excess_ppm;
-		}
 	}
 
 	nr_freeable = list_lru_shrink_count(&zswap_list_lru, sc);
@@ -1378,22 +1404,33 @@ static unsigned long zswap_shrinker_count(struct shrinker *shrinker,
 		return 0;
 
 	/*
-	 * Subtract from the lru size the number of pages that are recently swapped
-	 * in from disk. The idea is that had we protect the zswap's LRU by this
-	 * amount of pages, these disk swapins would not have happened.
+	 * Subtract from the unscaled LRU size the number of pages recently
+	 * swapped in from disk, before applying any pool-floor scaling. Under
+	 * emergency low-headroom reclaim, clear stale swap-in credits so
+	 * historical swap-ins cannot suppress urgent writeback for dozens of
+	 * shrinker passes. While the floor is active (including when
+	 * scale_ppm == 0), continue aging and bounding accumulated credits
+	 * against the unscaled LRU size.
 	 */
-	nr_disk_swapins_cur = atomic_long_read(nr_disk_swapins);
-	do {
-		if (nr_freeable >= nr_disk_swapins_cur)
-			nr_remain = 0;
-		else
-			nr_remain = nr_disk_swapins_cur - nr_freeable;
-	} while (!atomic_long_try_cmpxchg(
-		nr_disk_swapins, &nr_disk_swapins_cur, nr_remain));
+	if (low_headroom) {
+		atomic_long_set(nr_disk_swapins, 0);
+	} else {
+		nr_disk_swapins_cur = atomic_long_read(nr_disk_swapins);
+		do {
+			if (nr_freeable >= nr_disk_swapins_cur)
+				nr_remain = 0;
+			else
+				nr_remain = nr_disk_swapins_cur - nr_freeable;
+			if (scale_ppm < ZSWAP_SHRINKER_SCALE_PPM &&
+			    nr_remain > nr_freeable)
+				nr_remain = nr_freeable;
+		} while (!atomic_long_try_cmpxchg(
+			nr_disk_swapins, &nr_disk_swapins_cur, nr_remain));
 
-	nr_freeable -= nr_disk_swapins_cur - nr_remain;
-	if (!nr_freeable)
-		return 0;
+		nr_freeable -= min(nr_freeable, nr_disk_swapins_cur);
+		if (!nr_freeable || !scale_ppm)
+			return 0;
+	}
 
 	if (scale_ppm < ZSWAP_SHRINKER_SCALE_PPM) {
 		nr_freeable = mult_frac(nr_freeable, scale_ppm,

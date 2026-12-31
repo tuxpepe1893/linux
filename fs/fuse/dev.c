@@ -1007,7 +1007,8 @@ void fuse_copy_init(struct fuse_copy_state *cs, bool write,
  */
 static bool fuse_copy_by_fragment(struct fuse_copy_state *cs)
 {
-	return user_backed_iter(cs->iter) && mm_page_size(current->mm) != PAGE_SIZE;
+	return current->mm && user_backed_iter(cs->iter) &&
+	       mm_page_size(current->mm) != PAGE_SIZE;
 }
 
 static int fuse_copy_get_fragment(struct fuse_copy_state *cs)
