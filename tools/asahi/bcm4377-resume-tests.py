@@ -67,6 +67,12 @@ fixture=fixture.replace('struct bcm4377_hw *hw;', 'const struct bcm4377_hw *hw;'
 table_callbacks='''
 static int send_cal(struct bcm4377_data *);
 static int send_ptb(struct bcm4377_data *,const struct firmware *);
+static int bcm4377_rpm_resume_and_get(struct bcm4377_data *b)
+{
+	return pm_runtime_resume_and_get(&b->pdev->dev);
+}
+static void bcm4377_rpm_recovery_cancel(struct bcm4377_data *b) { (void)b; }
+static void bcm4377_rpm_recovery_resume(struct bcm4377_data *b) { (void)b; }
 #define bcm4378_send_calibration send_cal
 #define bcm4387_send_calibration send_cal
 #define bcm4388_send_calibration send_cal

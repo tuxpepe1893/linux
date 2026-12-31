@@ -15,11 +15,14 @@ def recovery_program(source):
     prefix = r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 #include <errno.h>
-struct pci_dev { unsigned refs; bool locked; };
+typedef uint32_t u32;
+struct device { int unused; };
+struct pci_dev { unsigned refs; bool locked; struct device dev; };
 struct work_struct { bool pending; };
-struct bcm4377_hw { bool disable_aspm; unsigned long bar2_offset; };
+struct bcm4377_hw { bool disable_aspm; unsigned long bar2_offset; u32 bar0_window1; };
 struct ring_state { unsigned value; };
 struct bcm4377_peripheral_info { unsigned words[8]; };
 struct hci_dev;
@@ -32,6 +35,8 @@ struct bcm4377_data {
     char *bar2;
     struct bcm4377_peripheral_info *peripheral_info;
     bool needs_reset, own_reset, rom_ready, irq_blocked, removing, reset_with_pci_lock, unquiesce_pending, running;
+    bool rpm_recovery_pending;
+    unsigned rpm_save_retries;
     unsigned bootstage, rti_status;
     struct work_struct power_lost_work;
     bool power_lost_booting;
@@ -48,9 +53,31 @@ static unsigned warnings;
 static void *bcm4377_reset_wq = (void *)1;
 static struct bcm4377_reset_work rebind;
 static struct bcm4377_data *resetting;
-#define BCM4377_BAR2_BOOTSTAGE 0x2004UL
+#define BCM4377_PCIECFG_BAR0_WINDOW1 0x80
+#define BCM4377_BAR2_BOOTSTAGE 0x200454
+#define BCM4377_BAR2_RTI_STATUS 0x20045c
 #define HCI_SETUP 1
-static unsigned ioread32(const void *addr) { assert(addr==resetting->bar2+resetting->hw->bar2_offset+BCM4377_BAR2_BOOTSTAGE);return bar2_bootstage; }
+static char bar2[BCM4377_BAR2_RTI_STATUS + sizeof(u32)];
+static bool pci_ready = true;
+static u32 bar2_rti, window = 0x18000000;
+static u32 ioread32(const void *addr)
+{
+    char *base = resetting->bar2 + resetting->hw->bar2_offset;
+    assert(pci_ready && resetting->irq_blocked);
+    if (addr == base + BCM4377_BAR2_BOOTSTAGE)
+        return bar2_bootstage;
+    assert(addr == base + BCM4377_BAR2_RTI_STATUS);
+    return bar2_rti;
+}
+static bool bcm4377_pci_ready(struct bcm4377_data *b) { assert(b == resetting); return pci_ready; }
+static int pci_read_config_dword(struct pci_dev *p, int reg, u32 *value)
+{
+    assert(p == resetting->pdev && reg == BCM4377_PCIECFG_BAR0_WINDOW1);
+    *value = window;
+    return 0;
+}
+static int pcibios_err_to_errno(int ret) { assert(ret > 0); return -EIO; }
+static bool bcm4377_rpm_has_error(struct device *dev) { assert(dev == &resetting->pdev->dev); return false; }
 #define work_pending(work) ((work)->pending)
 #define hci_get_drvdata(hdev) ((hdev)->data)
 #define hci_dev_test_flag(hdev,flag) ((void)(flag),(hdev)->setup)
@@ -75,10 +102,12 @@ static void queue_work(void *q, struct work_struct *w)
 #define dev_err_once(...) do { errors++; } while (0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
+#define smp_store_release(p,v) (*(p)=(v))
 #define bitmap_zero(p,n) do { assert((n)<=8*sizeof(*(p)));memset(p,0,sizeof(*(p))); } while (0)
 static int pci_irq_vector(struct pci_dev *p,unsigned index) { assert(p && !index);return 1; }
 static void disable_irq(int irq) { assert(irq==1);irq_disables++; }
 static void enable_irq(int irq) { assert(irq==1);irq_enables++; }
+static void synchronize_irq(int irq) { assert(irq == 1 && resetting->irq_blocked); }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) { (void)b; }
 /* bcm4377_reset_prepare/done must see own_reset across the driver's own reset. */
 static int pci_try_reset_function(struct pci_dev *p) { assert(p==resetting->pdev && resetting->own_reset && !p->locked);pci_resets++;return reset_error; }
@@ -90,10 +119,11 @@ static int pci_reset_function_locked(struct pci_dev *p)
     pci_resets++;
     return reset_error;
 }
-static void msleep(unsigned ms) { assert(ms==100); }
+/* A completed function reset returns the controller to its boot ROM. */
+static void msleep(unsigned ms) { assert(ms==100); bar2_bootstage = bar2_rti = 0; }
 static void pci_set_master(struct pci_dev *p) { assert(p); }
 static int bcm4377_init_cfg(struct bcm4377_data *b) { (void)b;return 0; }
-static int bcm4377_boot(struct bcm4377_data *b) { (void)b;boots++;return 0; }
+static int bcm4377_boot(struct bcm4377_data *b) { assert(!b->irq_blocked);boots++;return 0; }
 static int bcm4377_setup_rti(struct bcm4377_data *b) { (void)b;return 0; }
 static void bcm4377_sleep_reset_state(struct bcm4377_data *b) { (void)b; }
 '''
@@ -131,7 +161,8 @@ int main(void)
     assert(queued == 1 && pci.refs == 1 && errors == 1 && !b.rebind_work);
     bcm4377_hci_reset(&h);
     assert(queued == 1 && pci.refs == 1 && errors == 1);
-    struct bcm4377_hw hw={0};struct ring_state ring={.value=99};
+    struct bcm4377_hw hw={.bar0_window1=window};struct ring_state ring={.value=99};
+    b.bar2 = bar2;
     b.hw=&hw;b.ring_state=&ring;b.needs_reset=true;b.dma_window_base=0x10000100000UL;
     errors=0;
     assert(bcm4377_pci_reset(&b)==-EIO);
@@ -153,7 +184,6 @@ int main(void)
     assert(pci_resets==2 && irq_disables==2 && irq_enables==2 && boots==1);
     /* System resume verified the boot ROM (bootstage 0): no second FLR, just boot. */
     reset_error = 0;
-    b.bar2 = (char *)0x1000;
     bar2_bootstage = 0;
     b.rom_ready = true;
     assert(!bcm4377_pci_reset(&b) && pci_resets == 2 && boots == 2);
@@ -189,6 +219,18 @@ int main(void)
     assert(bcm4377_pci_reset(&b) == -EIO && pci_resets == 5 && boots == 6);
     assert(errors == 1 && !b.rom_ready && b.needs_reset && !b.own_reset);
     assert(irq_disables == 8 && irq_enables == 8);
+    /* Neither a missing PCI channel, a stale window nor a live RTI permits a boot. */
+    bar2_bootstage = 0;
+    ring.value = 77;
+    for (unsigned i = 0; i < 3; i++) {
+        b.rom_ready = true;
+        pci_ready = i != 0;
+        window = hw.bar0_window1 ^ (i == 1);
+        bar2_rti = i == 2;
+        assert(bcm4377_pci_reset(&b) == -EIO && pci_resets == 5 && boots == 6);
+        assert(b.irq_blocked && b.needs_reset && !b.rom_ready && ring.value == 77);
+        assert(irq_disables == 9 + i && irq_enables == irq_disables);
+    }
     return 0;
 }
 '''

@@ -2147,16 +2147,21 @@ static void bcm4377_runtime_pm_and_suspend_interaction_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bcm4377->hci_quiesced);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->running));
 
-	/* Drifted windows with a failed BAR2 read mark needs_reset. */
+	/* Drifted windows with a failed BAR2 read fail resume and request recovery. */
 	bcm4377->needs_reset = false;
 	bcm4377->rom_ready = false;
 	bcm4377->hci_quiesced = true;
 	iowrite32(U32_MAX, bcm4377->bar2 + bcm4377->hw->bar2_offset +
 		  BCM4377_BAR2_BOOTSTAGE);
 	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4] = 0;
-	KUNIT_EXPECT_EQ(test, bcm4377_runtime_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_resume(&ctx->pdev->dev), -EIO);
 	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_FALSE(test, bcm4377->rom_ready);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->rpm_recovery_pending));
 	bcm4377->needs_reset = false;
+	WRITE_ONCE(bcm4377->irq_blocked, false);
+	WRITE_ONCE(bcm4377->rpm_recovery_pending, false);
 
 	/*
 	 * System suspend while awake in D0 still writes QUIESCE even when

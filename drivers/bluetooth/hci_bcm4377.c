@@ -695,6 +695,10 @@ struct bcm4377_data {
 	bool rpm_enabled;
 	bool rpm_suspended;
 	bool hci_rpm_held;
+	bool rpm_recovery_inited;
+	bool rpm_recovery_pending;
+	u8 rpm_save_retries;
+	struct work_struct rpm_recovery_work;
 	bool wake_armed;
 	bool dark_held;
 
@@ -1386,7 +1390,11 @@ static irqreturn_t bcm4377_irq(int irq, void *data)
 {
 	struct bcm4377_data *bcm4377 = data;
 
-	if (READ_ONCE(bcm4377->irq_blocked) || READ_ONCE(bcm4377->rpm_suspended))
+	/* Pairs with smp_store_release() in PM suspend/resume and reset recovery. */
+	if (smp_load_acquire(&bcm4377->irq_blocked))
+		return IRQ_HANDLED;
+	/* Pairs with smp_store_release() in bcm4377_runtime_{suspend,resume}(). */
+	if (smp_load_acquire(&bcm4377->rpm_suspended))
 		return IRQ_HANDLED;
 
 	if (READ_ONCE(bcm4377->wake_armed))
@@ -1900,6 +1908,8 @@ static int bcm4377_init_cfg(struct bcm4377_data *bcm4377);
 static int bcm4377_boot(struct bcm4377_data *bcm4377);
 static int bcm4377_setup_rti(struct bcm4377_data *bcm4377);
 static bool bcm4377_mmio_ready(struct pci_dev *pdev);
+static bool bcm4377_pci_ready(struct bcm4377_data *bcm4377);
+static bool bcm4377_rpm_has_error(struct device *dev);
 
 static int bcm4377_reset_function(struct bcm4377_data *bcm4377, bool pci_locked)
 {
@@ -1934,6 +1944,9 @@ static void bcm4377_reset_ring_state(struct bcm4377_data *bcm4377)
 
 static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 {
+	struct pci_dev *pdev = bcm4377->pdev;
+	u32 win = 0, bootstage, rti_status;
+	bool need_flr;
 	int ret;
 	int irq;
 
@@ -1946,16 +1959,18 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	 * bootstage == 0 and RTI == 0), so no FLR is needed and no DMA runs.
 	 */
 	if (bcm4377->dma_window_base && !bcm4377->rom_ready) {
-		dev_err_once(&bcm4377->pdev->dev,
+		dev_err_once(&pdev->dev,
 			     "controller recovery requires a platform reboot\n");
 		return -EIO;
 	}
 
 	/* Keep retrying a full reset if any recovery stage fails. */
 	bcm4377->needs_reset = true;
-	dev_info(&bcm4377->pdev->dev, "performing hardware reset recovery\n");
+	dev_info(&pdev->dev, "performing hardware reset recovery\n");
 
-	irq = pci_irq_vector(bcm4377->pdev, 0);
+	/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+	smp_store_release(&bcm4377->irq_blocked, true);
+	irq = pci_irq_vector(pdev, 0);
 	if (irq > 0)
 		disable_irq(irq);
 
@@ -1964,15 +1979,20 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 
 	/*
 	 * System resume may already have established the boot ROM state.
-	 * If bootstage is nonzero, firmware is still live and must take an FLR
-	 * before bcm4377_boot() starts cleanly from bootstage 0.
+	 * Only inspect BAR2 when the PCI channel, D0, BARs, and memory
+	 * decoding are verified ready; otherwise force an FLR on low-window
+	 * devices or fail closed on high-window devices.
 	 */
-	if (!bcm4377->rom_ready ||
-	    ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
-		     BCM4377_BAR2_BOOTSTAGE) != 0) {
+	need_flr = !bcm4377->rom_ready || !bcm4377_pci_ready(bcm4377);
+	if (!need_flr) {
+		bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
+				     BCM4377_BAR2_BOOTSTAGE);
+		need_flr = bootstage != 0;
+	}
+	if (need_flr) {
 		if (bcm4377->dma_window_base) {
 			bcm4377->rom_ready = false;
-			dev_err_once(&bcm4377->pdev->dev,
+			dev_err_once(&pdev->dev,
 				     "controller recovery requires a platform reboot\n");
 			ret = -EIO;
 			goto out_irq;
@@ -1981,7 +2001,7 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 		ret = bcm4377_reset_function(bcm4377, bcm4377->reset_with_pci_lock);
 		WRITE_ONCE(bcm4377->own_reset, false);
 		if (ret) {
-			dev_err(&bcm4377->pdev->dev,
+			dev_err(&pdev->dev,
 				"function level reset failed: %d\n", ret);
 			goto out_irq;
 		}
@@ -1990,15 +2010,45 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	}
 	bcm4377->rom_ready = false;
 
-	pci_set_master(bcm4377->pdev);
-
-	ret = bcm4377_init_cfg(bcm4377);
-	if (ret) {
-		dev_err(&bcm4377->pdev->dev,
-			"failed to reinitialize PCI config: %d\n", ret);
+	if (!bcm4377_pci_ready(bcm4377)) {
+		ret = -EIO;
+		dev_err(&pdev->dev,
+			"PCI D0/BAR/MMIO readiness check failed after reset\n");
 		goto out_irq;
 	}
-	WRITE_ONCE(bcm4377->irq_blocked, false);
+
+	pci_set_master(pdev);
+
+	ret = bcm4377_init_cfg(bcm4377);
+	if (ret > 0)
+		ret = pcibios_err_to_errno(ret);
+	if (!ret) {
+		ret = pci_read_config_dword(pdev, BCM4377_PCIECFG_BAR0_WINDOW1,
+					    &win);
+		if (ret > 0)
+			ret = pcibios_err_to_errno(ret);
+		if (!ret && win != bcm4377->hw->bar0_window1)
+			ret = -EIO;
+	}
+	if (ret || !bcm4377_pci_ready(bcm4377)) {
+		if (!ret)
+			ret = -EIO;
+		dev_err(&pdev->dev,
+			"failed to reinitialize PCI config/MMIO: %d\n", ret);
+		goto out_irq;
+	}
+
+	bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
+			     BCM4377_BAR2_BOOTSTAGE);
+	rti_status = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
+			      BCM4377_BAR2_RTI_STATUS);
+	if (bootstage != 0 || rti_status != 0) {
+		dev_err(&pdev->dev,
+			"controller not in boot ROM after reset (boot %#x RTI %#x)\n",
+			bootstage, rti_status);
+		ret = -EIO;
+		goto out_irq;
+	}
 
 	WRITE_ONCE(bcm4377->running, false);
 	WRITE_ONCE(bcm4377->bootstage, 0);
@@ -2019,27 +2069,45 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 		       bcm4377->control_h2d_ring.n_entries *
 			       sizeof(*bcm4377->control_h2d_ring.events));
 
+	/*
+	 * All hardware readiness checks (D0, online PCI channel, BARs,
+	 * memory decoding, private PCI windows, boot ROM state) and host
+	 * ring resets are complete: open IRQ admission for firmware boot.
+	 * Pairs with smp_load_acquire() in bcm4377_irq().
+	 */
+	smp_store_release(&bcm4377->irq_blocked, false);
 	if (irq > 0)
 		enable_irq(irq);
 
 	ret = bcm4377_boot(bcm4377);
 	if (ret) {
-		dev_err(&bcm4377->pdev->dev, "failed to reboot firmware: %d\n",
+		dev_err(&pdev->dev, "failed to reboot firmware: %d\n",
 			ret);
-		return ret;
+		goto err_block_irq;
 	}
 
 	ret = bcm4377_setup_rti(bcm4377);
 	if (ret) {
-		dev_err(&bcm4377->pdev->dev, "failed to re-setup RTI: %d\n",
+		dev_err(&pdev->dev, "failed to re-setup RTI: %d\n",
 			ret);
-		return ret;
+		goto err_block_irq;
 	}
 
 	bcm4377->needs_reset = false;
-	dev_info(&bcm4377->pdev->dev,
+	if (!bcm4377_rpm_has_error(&pdev->dev)) {
+		WRITE_ONCE(bcm4377->rpm_recovery_pending, false);
+		bcm4377->rpm_save_retries = 0;
+	}
+	dev_info(&pdev->dev,
 		 "hardware reset recovery completed successfully\n");
 	return 0;
+
+err_block_irq:
+	/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+	smp_store_release(&bcm4377->irq_blocked, true);
+	if (irq > 0)
+		synchronize_irq(irq);
+	return ret;
 
 out_irq:
 	if (irq > 0)
@@ -2330,6 +2398,8 @@ static void bcm4377_resume_recovery_unblock(struct bcm4377_data *bcm4377)
 	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 }
 
+static int bcm4377_rpm_resume_and_get(struct bcm4377_data *bcm4377);
+
 static int bcm4377_hci_open(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
@@ -2337,7 +2407,7 @@ static int bcm4377_hci_open(struct hci_dev *hdev)
 	int ret;
 
 	if (bcm4377->rpm_enabled) {
-		ret = pm_runtime_resume_and_get(&bcm4377->pdev->dev);
+		ret = bcm4377_rpm_resume_and_get(bcm4377);
 		if (ret < 0)
 			return ret;
 		rpm_held = true;
@@ -3644,6 +3714,10 @@ static const struct pci_error_handlers bcm4377_err_handler = {
 	.reset_done = bcm4377_reset_done,
 };
 
+static void bcm4377_rpm_recovery_work(struct work_struct *work);
+static void bcm4377_rpm_recovery_cancel(struct bcm4377_data *bcm4377);
+static void bcm4377_rpm_recovery_resume(struct bcm4377_data *bcm4377);
+
 static void bcm4377_hci_unregister_dev(void *data)
 {
 	struct hci_dev *hdev = data;
@@ -3651,11 +3725,13 @@ static void bcm4377_hci_unregister_dev(void *data)
 
 	WRITE_ONCE(bcm4377->removing, true);
 	cancel_work_sync(&bcm4377->power_lost_work);
+	bcm4377_rpm_recovery_cancel(bcm4377);
 	bcm4377_resume_recovery_stop(bcm4377);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
 	cancel_delayed_work_sync(&bcm4377->setup_retry_work);
 	hci_unregister_dev(hdev);
-	/* Close may have admitted a retry before the first cancellation. */
+	/* Open/close may have admitted recovery or setup retry before the first fence. */
+	bcm4377_rpm_recovery_cancel(bcm4377);
 	cancel_delayed_work_sync(&bcm4377->setup_retry_work);
 }
 
@@ -3721,6 +3797,54 @@ static int bcm4377_setup_dma(struct bcm4377_data *bcm4377)
 	return 0;
 }
 
+static int bcm4377_probe_enable_mmio(struct bcm4377_data *bcm4377)
+{
+	struct pci_dev *pdev = bcm4377->pdev;
+	u32 win = 0;
+	int ret;
+
+	ret = pcim_enable_device(pdev);
+	if (ret)
+		return ret;
+
+	bcm4377->bar0 = pcim_iomap(pdev, 0, 0);
+	if (!bcm4377->bar0)
+		return -EBUSY;
+	bcm4377->bar2 = pcim_iomap(pdev, 2, 0);
+	if (!bcm4377->bar2)
+		return -EBUSY;
+
+	if (!bcm4377_pci_ready(bcm4377)) {
+		dev_err(&pdev->dev,
+			"PCI D0/BAR/MMIO readiness check failed during probe\n");
+		return -EIO;
+	}
+
+	pci_set_master(pdev);
+
+	ret = bcm4377_init_cfg(bcm4377);
+	if (ret > 0)
+		ret = pcibios_err_to_errno(ret);
+	if (!ret) {
+		ret = pci_read_config_dword(pdev, BCM4377_PCIECFG_BAR0_WINDOW1,
+					    &win);
+		if (ret > 0)
+			ret = pcibios_err_to_errno(ret);
+		if (!ret && win != bcm4377->hw->bar0_window1)
+			ret = -EIO;
+	}
+	if (ret || !bcm4377_pci_ready(bcm4377)) {
+		if (!ret)
+			ret = -EIO;
+		dev_err(&pdev->dev,
+			"PCI config/MMIO verification failed during probe: %d\n",
+			ret);
+		return ret;
+	}
+
+	return 0;
+}
+
 static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct bcm4377_data *bcm4377;
@@ -3759,6 +3883,8 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	spin_lock_init(&bcm4377->sleep_lock);
 	INIT_WORK(&bcm4377->resume_work, bcm4377_resume_recovery_work);
 	INIT_WORK(&bcm4377->power_lost_work, bcm4377_power_lost_work);
+	INIT_WORK(&bcm4377->rpm_recovery_work, bcm4377_rpm_recovery_work);
+	bcm4377->rpm_recovery_inited = true;
 
 	ret = bcm4377_prepare_rings(bcm4377);
 	if (ret)
@@ -3797,21 +3923,9 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 */
 	msleep(100);
 
-	ret = pcim_enable_device(pdev);
+	ret = bcm4377_probe_enable_mmio(bcm4377);
 	if (ret)
 		return ret;
-	pci_set_master(pdev);
-
-	ret = bcm4377_init_cfg(bcm4377);
-	if (ret)
-		return ret;
-
-	bcm4377->bar0 = pcim_iomap(pdev, 0, 0);
-	if (!bcm4377->bar0)
-		return -EBUSY;
-	bcm4377->bar2 = pcim_iomap(pdev, 2, 0);
-	if (!bcm4377->bar2)
-		return -EBUSY;
 
 	ret = bcm4377_parse_otp(bcm4377);
 	if (ret) {
@@ -3912,13 +4026,33 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		 * keep runtime PM bounded to D3hot on the shared radio slot.
 		 * High-window radios stay out of runtime PM until D3hot
 		 * retention is proven on them.
+		 *
+		 * If a previous binding left a persistent runtime_error (for
+		 * example after a failed rollback that escalated to rebind),
+		 * repair runtime PM status only now that probe has verified
+		 * D0, BARs, MMIO, config, firmware boot, and RTI readiness.
 		 */
-		dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_NO_DIRECT_COMPLETE);
-		pci_d3cold_disable(pdev);
-		pm_runtime_set_autosuspend_delay(&pdev->dev,
-						 BCM4377_AUTOSUSPEND_DELAY_MS);
-		pm_runtime_use_autosuspend(&pdev->dev);
-		bcm4377->rpm_enabled = true;
+		if (bcm4377_rpm_has_error(&pdev->dev)) {
+			if (bcm4377_pci_ready(bcm4377)) {
+				ret = pm_runtime_set_active(&pdev->dev);
+				if (ret)
+					dev_warn(&pdev->dev,
+						 "failed to clear runtime PM error on probe: %d\n",
+						 ret);
+			} else {
+				dev_warn(&pdev->dev,
+					 "leaving runtime PM error latched until PCI readiness is confirmed\n");
+			}
+		}
+		if (!bcm4377_rpm_has_error(&pdev->dev)) {
+			dev_pm_set_driver_flags(&pdev->dev,
+						DPM_FLAG_NO_DIRECT_COMPLETE);
+			pci_d3cold_disable(pdev);
+			pm_runtime_set_autosuspend_delay(&pdev->dev,
+							 BCM4377_AUTOSUSPEND_DELAY_MS);
+			pm_runtime_use_autosuspend(&pdev->dev);
+			bcm4377->rpm_enabled = true;
+		}
 	}
 
 	/* Returns the new index on success: hci1 when an earlier hci0 is still held. */
@@ -3961,12 +4095,19 @@ static void bcm4377_remove(struct pci_dev *pdev)
 {
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
 
-	if (bcm4377 && bcm4377->rpm_enabled) {
+	if (!bcm4377)
+		return;
+
+	WRITE_ONCE(bcm4377->removing, true);
+	if (bcm4377->rpm_enabled) {
 		/*
-		 * Balance probe's pm_runtime_put_autosuspend() and
-		 * pm_runtime_allow() while pci_device_remove() holds the
-		 * device active in D0, so devres teardown never touches D3.
+		 * Cancel any queued runtime-PM rollback recovery before
+		 * tearing down runtime PM and devres state, and balance
+		 * probe's pm_runtime_put_autosuspend() and pm_runtime_allow()
+		 * while pci_device_remove() holds the device active in D0, so
+		 * devres teardown never touches D3.
 		 */
+		bcm4377_rpm_recovery_cancel(bcm4377);
 		bcm4377->rpm_enabled = false;
 		pm_runtime_get_sync(&pdev->dev);
 		pm_runtime_forbid(&pdev->dev);
@@ -4100,6 +4241,7 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 		if (ret)
 			dev_warn(dev, "recovery from the last sleep failed: %d\n", ret);
 	}
+	bcm4377_rpm_recovery_cancel(bcm4377);
 	bcm4377_resume_recovery_stop(bcm4377);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
 	cancel_delayed_work_sync(&bcm4377->setup_retry_work);
@@ -4115,6 +4257,7 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 			bcm4377_resume_recovery_unblock(bcm4377);
 			bcm4377_queue_setup_retry(bcm4377);
+			bcm4377_rpm_recovery_resume(bcm4377);
 		}
 		return ret;
 	}
@@ -4227,6 +4370,70 @@ static bool bcm4377_mmio_ready(struct pci_dev *pdev)
 	if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX)
 		return false;
 	return !!(cmd & PCI_COMMAND_MEMORY);
+}
+
+static bool bcm4377_bar_programmed(struct pci_dev *pdev, int bar)
+{
+	struct resource *res = &pdev->resource[bar];
+	u32 reg = PCI_BASE_ADDRESS_0 + 4 * bar;
+	u32 lo = 0, hi = 0;
+	pci_bus_addr_t expected;
+	int ret;
+
+	if (!(res->flags & IORESOURCE_MEM))
+		return true;
+	if ((res->flags & IORESOURCE_UNSET) || !pci_resource_len(pdev, bar))
+		return false;
+	if (res->flags & IORESOURCE_PCI_FIXED)
+		return true;
+	if (!pdev->bus)
+		return false;
+
+	ret = pci_read_config_dword(pdev, reg, &lo);
+	if (ret || PCI_POSSIBLE_ERROR(lo))
+		return false;
+
+	expected = pci_bus_address(pdev, bar);
+	if ((lo & (u32)PCI_BASE_ADDRESS_MEM_MASK) !=
+	    (lower_32_bits(expected) & (u32)PCI_BASE_ADDRESS_MEM_MASK))
+		return false;
+
+	if (res->flags & IORESOURCE_MEM_64) {
+		ret = pci_read_config_dword(pdev, reg + 4, &hi);
+		if (ret || PCI_POSSIBLE_ERROR(hi) ||
+		    hi != upper_32_bits(expected))
+			return false;
+	}
+
+	return true;
+}
+
+static bool bcm4377_pci_ready(struct bcm4377_data *bcm4377)
+{
+	struct pci_dev *pdev = bcm4377->pdev;
+
+	if (!bcm4377->bar0 || !bcm4377->bar2)
+		return false;
+	if (pci_channel_offline(pdev))
+		return false;
+	if (READ_ONCE(pdev->current_state) != PCI_D0)
+		return false;
+	if (pdev->pm_cap) {
+		u16 pmcsr = 0;
+
+		if (pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL,
+					 &pmcsr) ||
+		    PCI_POSSIBLE_ERROR(pmcsr) ||
+		    (pmcsr & PCI_PM_CTRL_STATE_MASK) != PCI_D0)
+			return false;
+	}
+	if (!bcm4377_mmio_ready(pdev))
+		return false;
+	if (!bcm4377_bar_programmed(pdev, 0) ||
+	    !bcm4377_bar_programmed(pdev, 2))
+		return false;
+
+	return true;
 }
 
 static int bcm4377_read_rom_ready(struct bcm4377_data *bcm4377,
@@ -4441,6 +4648,7 @@ static int bcm4377_resume(struct device *dev)
 		bcm4377->resume_powered = false;
 		dev_err(dev,
 			"PCIe device absent or MMIO disabled on resume, skipping BAR0 access\n");
+		bcm4377_rpm_recovery_resume(bcm4377);
 		apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
 		return -ENODEV;
 	}
@@ -4480,6 +4688,7 @@ static int bcm4377_resume(struct device *dev)
 		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 		if (!ret)
 			bcm4377_queue_setup_retry(bcm4377);
+		bcm4377_rpm_recovery_resume(bcm4377);
 	}
 	return ret;
 }
@@ -4578,24 +4787,261 @@ static void bcm4377_complete(struct device *dev)
 	}
 }
 
+static bool bcm4377_rpm_has_error(struct device *dev)
+{
+#ifdef CONFIG_PM
+	return READ_ONCE(dev->power.runtime_error) != 0;
+#else
+	return false;
+#endif
+}
+
+static void bcm4377_queue_rpm_recovery(struct bcm4377_data *bcm4377)
+{
+	/* Preserve high-window reset restrictions. */
+	if (bcm4377->dma_window_base)
+		return;
+	WRITE_ONCE(bcm4377->rpm_recovery_pending, true);
+	if (bcm4377->rpm_enabled && !READ_ONCE(bcm4377->removing))
+		queue_work(system_freezable_wq, &bcm4377->rpm_recovery_work);
+}
+
+static void bcm4377_rpm_recovery_cancel(struct bcm4377_data *bcm4377)
+{
+	if (bcm4377->rpm_recovery_inited)
+		cancel_work_sync(&bcm4377->rpm_recovery_work);
+}
+
+static void bcm4377_rpm_recovery_resume(struct bcm4377_data *bcm4377)
+{
+	if (bcm4377->rpm_enabled && !bcm4377->dma_window_base &&
+	    READ_ONCE(bcm4377->rpm_recovery_pending) &&
+	    !READ_ONCE(bcm4377->removing))
+		queue_work(system_freezable_wq, &bcm4377->rpm_recovery_work);
+}
+
+static int bcm4377_recover_rpm_error(struct bcm4377_data *bcm4377)
+{
+	struct pci_dev *pdev = bcm4377->pdev;
+	struct device *dev = &pdev->dev;
+	struct device *parent = dev->parent;
+	bool parent_rpm_held = false;
+	int ret;
+
+	/* Preserve high-window reset restrictions. */
+	if (bcm4377->dma_window_base)
+		return -EIO;
+	if (READ_ONCE(bcm4377->removing))
+		return -ENODEV;
+
+	/*
+	 * Wait for the failing runtime PM transition to finish latching its
+	 * status and error before touching hardware or repairing runtime PM.
+	 */
+	pm_runtime_barrier(dev);
+
+	/*
+	 * Hold the parent bridge active across reset, firmware boot,
+	 * readiness verification, and pm_runtime_set_active(dev) so it cannot
+	 * autosuspend after a failed child runtime resume.
+	 */
+	if (parent) {
+		ret = pm_runtime_get_sync(parent);
+		if (ret < 0) {
+			pm_runtime_put_noidle(parent);
+			return ret;
+		}
+		parent_rpm_held = true;
+		ret = 0;
+	}
+
+	/*
+	 * Prevent concurrent runtime PM transitions while reset recovery
+	 * restores verified D0, PCI config, MMIO, and firmware readiness.
+	 */
+	pm_runtime_disable(dev);
+
+	if (READ_ONCE(bcm4377->removing)) {
+		ret = -ENODEV;
+		goto out_enable;
+	}
+
+	/*
+	 * If a racing caller already completed recovery and repaired runtime
+	 * PM status, nothing more to do.
+	 */
+	/* Pairs with smp_store_release() in PM suspend/resume and reset recovery. */
+	if (!smp_load_acquire(&bcm4377->irq_blocked) &&
+	    !READ_ONCE(bcm4377->rpm_recovery_pending) &&
+	    !bcm4377->needs_reset && !bcm4377_rpm_has_error(dev)) {
+		ret = 0;
+		goto out_enable;
+	}
+
+	/*
+	 * Keep IRQ admission closed until full reset recovery succeeds.
+	 * Pairs with smp_load_acquire() in bcm4377_irq().
+	 */
+	smp_store_release(&bcm4377->irq_blocked, true);
+	if (pdev->irq > 0)
+		synchronize_irq(pdev->irq);
+
+	WRITE_ONCE(bcm4377->unquiesce_pending, false);
+	bcm4377_sleep_reset_state(bcm4377);
+	bcm4377->hci_quiesced = false;
+	bcm4377->rom_ready = false;
+
+	ret = bcm4377_pci_reset(bcm4377);
+	if (ret)
+		goto out_enable;
+
+	/*
+	 * Final hardware verification before repairing runtime PM status:
+	 * D0, online PCI channel, required BARs, memory decoding, and live
+	 * controller readiness must all hold.
+	 */
+	if (!bcm4377_pci_ready(bcm4377) || !READ_ONCE(bcm4377->running)) {
+		bcm4377->needs_reset = true;
+		/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+		smp_store_release(&bcm4377->irq_blocked, true);
+		if (pdev->irq > 0)
+			synchronize_irq(pdev->irq);
+		ret = -EIO;
+		goto out_enable;
+	}
+
+	bcm4377->cal_needed = true;
+	bcm4377->cal_loaded = false;
+
+	/*
+	 * Repair runtime PM status and clear persistent runtime_error only
+	 * after reset recovery and hardware readiness checks have succeeded.
+	 */
+	ret = pm_runtime_set_active(dev);
+	if (ret) {
+		bcm4377->needs_reset = true;
+		/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+		smp_store_release(&bcm4377->irq_blocked, true);
+		if (pdev->irq > 0)
+			synchronize_irq(pdev->irq);
+		goto out_enable;
+	}
+
+	WRITE_ONCE(bcm4377->rpm_recovery_pending, false);
+	bcm4377->rpm_save_retries = 0;
+	pm_runtime_mark_last_busy(dev);
+
+out_enable:
+	pm_runtime_enable(dev);
+	if (parent_rpm_held)
+		pm_runtime_put_sync(parent);
+	return ret;
+}
+
+static void bcm4377_rpm_recovery_work(struct work_struct *work)
+{
+	struct bcm4377_data *bcm4377 = container_of(work, struct bcm4377_data,
+						    rpm_recovery_work);
+	struct hci_dev *hdev = bcm4377->hdev;
+	int ret;
+
+	if (READ_ONCE(bcm4377->removing) || bcm4377->dma_window_base)
+		return;
+
+	hci_req_sync_lock(hdev);
+	if (READ_ONCE(bcm4377->removing) || !bcm4377->rpm_enabled) {
+		hci_req_sync_unlock(hdev);
+		return;
+	}
+	if (!READ_ONCE(bcm4377->rpm_recovery_pending) &&
+	    !bcm4377_rpm_has_error(&bcm4377->pdev->dev)) {
+		hci_req_sync_unlock(hdev);
+		return;
+	}
+
+	ret = bcm4377_recover_rpm_error(bcm4377);
+	if (!ret && !test_bit(HCI_UP, &hdev->flags)) {
+		/*
+		 * Controller is recovered in D0 while HCI remains closed:
+		 * quiesce firmware again and resume autosuspend.
+		 */
+		if (!bcm4377->hci_quiesced && !bcm4377->quiesced &&
+		    bcm4377_mmio_ready(bcm4377->pdev))
+			bcm4377_sleep_quiesce(bcm4377, &bcm4377->hci_quiesced);
+		pm_request_autosuspend(&bcm4377->pdev->dev);
+	}
+	hci_req_sync_unlock(hdev);
+
+	if (ret && !READ_ONCE(bcm4377->removing) && ret != -EAGAIN) {
+		dev_err(&bcm4377->pdev->dev,
+			"runtime PM rollback recovery failed: %d\n", ret);
+		bcm4377_queue_rebind(bcm4377,
+				     "runtime PM rollback recovery failed",
+				     true);
+	}
+}
+
+static int bcm4377_rpm_resume_and_get(struct bcm4377_data *bcm4377)
+{
+	struct device *dev = &bcm4377->pdev->dev;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret >= 0)
+		return 0;
+
+	if (ret == -EACCES || bcm4377->dma_window_base ||
+	    (!bcm4377->needs_reset &&
+	     !READ_ONCE(bcm4377->rpm_recovery_pending) &&
+	     !bcm4377_rpm_has_error(dev)))
+		return ret;
+
+	ret = bcm4377_recover_rpm_error(bcm4377);
+	if (ret) {
+		if (ret != -ENODEV)
+			bcm4377_queue_rpm_recovery(bcm4377);
+		return ret;
+	}
+
+	return pm_runtime_resume_and_get(dev);
+}
+
+#define BCM4377_RPM_SAVE_MAX_RETRIES 3
+
+static bool bcm4377_rpm_save_error_retryable(int error)
+{
+	return error == -EIO || error == -ETIMEDOUT ||
+	       error == -EBUSY || error == -EAGAIN;
+}
+
 static int bcm4377_runtime_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+	bool did_quiesce = false;
+	bool d3_failed = false;
+	bool irq_blocked;
+	bool operational;
+	int ret;
 
 	if (!bcm4377 || !bcm4377->hw || !bcm4377->hw->pci_d3_sleep ||
 	    bcm4377->dma_window_base)
 		return -EBUSY;
 
 	if (READ_ONCE(bcm4377->power_lost_booting) ||
-	    work_pending(&bcm4377->power_lost_work))
+	    work_pending(&bcm4377->power_lost_work) ||
+	    READ_ONCE(bcm4377->rpm_recovery_pending) ||
+	    work_pending(&bcm4377->rpm_recovery_work))
 		return -EBUSY;
 
 	if (!bcm4377->hci_quiesced && !bcm4377->quiesced &&
-	    !bcm4377->needs_reset && bcm4377_mmio_ready(pdev))
+	    !bcm4377->needs_reset && bcm4377_mmio_ready(pdev)) {
 		bcm4377_sleep_quiesce(bcm4377, &bcm4377->hci_quiesced);
+		did_quiesce = true;
+	}
 
-	WRITE_ONCE(bcm4377->rpm_suspended, true);
+	/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+	smp_store_release(&bcm4377->rpm_suspended, true);
 	if (pdev->irq > 0)
 		synchronize_irq(pdev->irq);
 
@@ -4603,12 +5049,142 @@ static int bcm4377_runtime_suspend(struct device *dev)
 	 * Save PCI state and enter D3hot directly with PME disabled so the PCI
 	 * core does not arm PME or start 1 Hz PME polling while closed.
 	 */
-	pci_save_state(pdev);
+	ret = pci_save_state(pdev);
+	if (ret)
+		goto rollback;
+
 	pci_enable_wake(pdev, PCI_D3hot, false);
 	pci_pme_active(pdev, false);
-	pci_set_power_state(pdev, PCI_D3hot);
+	ret = pci_set_power_state(pdev, PCI_D3hot);
+	if (pdev->pm_cap) {
+		u16 pmcsr = 0;
 
+		if (!ret && READ_ONCE(pdev->current_state) != PCI_D3hot)
+			ret = -EIO;
+		if (!ret) {
+			int perr = pci_read_config_word(pdev,
+							pdev->pm_cap + PCI_PM_CTRL,
+							&pmcsr);
+
+			if (perr || PCI_POSSIBLE_ERROR(pmcsr) ||
+			    (pmcsr & PCI_PM_CTRL_STATE_MASK) != PCI_D3hot)
+				ret = -EIO;
+		}
+		if (ret) {
+			d3_failed = true;
+			goto rollback;
+		}
+	}
+
+	bcm4377->rpm_save_retries = 0;
 	return 0;
+
+rollback:
+	/* Pairs with smp_store_release() in PM suspend/resume and reset recovery. */
+	irq_blocked = smp_load_acquire(&bcm4377->irq_blocked);
+	operational = !bcm4377->needs_reset && !irq_blocked;
+
+	if (d3_failed) {
+		u32 win = 0;
+		int d0_ret = pci_set_power_state(pdev, PCI_D0);
+		int win_ret;
+
+		if (d0_ret)
+			operational = false;
+		if (!d0_ret && pdev->state_saved && !pci_channel_offline(pdev) &&
+		    pci_device_is_present(pdev)) {
+			u16 pmcsr = 0;
+
+			if (!pci_read_config_word(pdev,
+						  pdev->pm_cap + PCI_PM_CTRL,
+						  &pmcsr) &&
+			    !PCI_POSSIBLE_ERROR(pmcsr) &&
+			    (pmcsr & PCI_PM_CTRL_STATE_MASK) == PCI_D0)
+				pci_restore_state(pdev);
+			else
+				operational = false;
+		}
+		pdev->state_saved = false;
+		if (operational) {
+			win_ret = pci_read_config_dword(pdev,
+							BCM4377_PCIECFG_BAR0_WINDOW1,
+							&win);
+			if (win_ret > 0)
+				win_ret = pcibios_err_to_errno(win_ret);
+			if (win_ret || win != bcm4377->hw->bar0_window1)
+				operational = false;
+		}
+	} else {
+		pdev->state_saved = false;
+	}
+
+	if (operational && !bcm4377_pci_ready(bcm4377))
+		operational = false;
+
+	if (did_quiesce) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+		WRITE_ONCE(bcm4377->unquiesce_pending, false);
+		WRITE_ONCE(bcm4377->sleep_state,
+			   BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+		bcm4377->periph_wake_pending = false;
+		bcm4377->periph_sleep_pinned = false;
+		bcm4377->pending_doorbells = 0;
+		if (operational) {
+			iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
+				  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+			if (ioread32(bcm4377->bar0 +
+				     BCM4377_BAR0_SLEEP_CONTROL) == U32_MAX) {
+				operational = false;
+				bcm4377->needs_reset = true;
+			}
+		} else {
+			bcm4377->needs_reset = true;
+		}
+		bcm4377->hci_quiesced = false;
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+
+		if (operational && !bcm4377_pci_ready(bcm4377)) {
+			operational = false;
+			bcm4377->needs_reset = true;
+		}
+	}
+
+	/*
+	 * Complete unquiesce and synchronized state cleanup before reopening
+	 * normal IRQ processing. When rollback fails, keep IRQ admission
+	 * closed via irq_blocked (synchronized before clearing rpm_suspended)
+	 * and schedule process-context reset recovery. When operational in D0,
+	 * propagate structural errors directly and bound transient retries so
+	 * autosuspend cannot spin indefinitely.
+	 */
+	if (!operational) {
+		bcm4377->needs_reset = true;
+		/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+		smp_store_release(&bcm4377->irq_blocked, true);
+		if (pdev->irq > 0)
+			synchronize_irq(pdev->irq);
+		/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+		smp_store_release(&bcm4377->rpm_suspended, false);
+		bcm4377_queue_rpm_recovery(bcm4377);
+		return (ret == -EBUSY || ret == -EAGAIN) ? -EIO : ret;
+	}
+
+	/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+	smp_store_release(&bcm4377->rpm_suspended, false);
+
+	if (bcm4377_rpm_save_error_retryable(ret)) {
+		bcm4377->rpm_save_retries++;
+		if (bcm4377->rpm_save_retries <= BCM4377_RPM_SAVE_MAX_RETRIES) {
+			pm_runtime_mark_last_busy(dev);
+			return -EBUSY;
+		}
+		bcm4377_queue_rpm_recovery(bcm4377);
+		return -EIO;
+	}
+
+	return ret;
 }
 
 static int bcm4377_runtime_resume(struct device *dev)
@@ -4626,12 +5202,27 @@ static int bcm4377_runtime_resume(struct device *dev)
 	if (ret > 0)
 		ret = pcibios_err_to_errno(ret);
 	if (ret || win == U32_MAX) {
+		if (!ret)
+			ret = -EIO;
 		bcm4377->needs_reset = true;
 	} else if (win != bcm4377->hw->bar0_window1) {
+		u32 after = 0;
+
 		ret = bcm4377_init_cfg(bcm4377);
 		if (ret > 0)
 			ret = pcibios_err_to_errno(ret);
-		if (ret || !bcm4377_mmio_ready(pdev) || !bcm4377->bar2) {
+		if (!ret) {
+			ret = pci_read_config_dword(pdev,
+						    BCM4377_PCIECFG_BAR0_WINDOW1,
+						    &after);
+			if (ret > 0)
+				ret = pcibios_err_to_errno(ret);
+			if (!ret && after != bcm4377->hw->bar0_window1)
+				ret = -EIO;
+		}
+		if (ret || !bcm4377_pci_ready(bcm4377)) {
+			if (!ret)
+				ret = -EIO;
 			bcm4377->needs_reset = true;
 		} else {
 			void __iomem *regs = bcm4377->bar2 +
@@ -4641,8 +5232,15 @@ static int bcm4377_runtime_resume(struct device *dev)
 			bootstage = ioread32(regs + BCM4377_BAR2_BOOTSTAGE);
 			rti_status = ioread32(regs + BCM4377_BAR2_RTI_STATUS);
 			if (bootstage == U32_MAX || rti_status == U32_MAX) {
+				ret = -EIO;
 				bcm4377->needs_reset = true;
 			} else if (!bootstage && !rti_status) {
+				/*
+				 * Hardware is verified ready in D0 with valid
+				 * BARs and MMIO, and D3hot soft-reset cleanly
+				 * returned the controller to its boot ROM:
+				 * defer firmware boot to the next HCI open.
+				 */
 				bcm4377->needs_reset = true;
 				bcm4377->rom_ready = true;
 				bcm4377->hci_quiesced = false;
@@ -4650,8 +5248,24 @@ static int bcm4377_runtime_resume(struct device *dev)
 				WRITE_ONCE(bcm4377->running, false);
 			}
 		}
+	} else if (!bcm4377_pci_ready(bcm4377)) {
+		ret = -EIO;
+		bcm4377->needs_reset = true;
 	}
-	WRITE_ONCE(bcm4377->rpm_suspended, false);
+	if (ret || bcm4377->needs_reset) {
+		/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+		smp_store_release(&bcm4377->irq_blocked, true);
+		if (pdev->irq > 0)
+			synchronize_irq(pdev->irq);
+	}
+	/* Pairs with smp_load_acquire() in bcm4377_irq(). */
+	smp_store_release(&bcm4377->rpm_suspended, false);
+	if (ret) {
+		bcm4377->rom_ready = false;
+		bcm4377_queue_rpm_recovery(bcm4377);
+	} else {
+		bcm4377->rpm_save_retries = 0;
+	}
 	return ret;
 }
 
