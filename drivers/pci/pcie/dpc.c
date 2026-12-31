@@ -43,36 +43,57 @@ static const char * const rp_pio_error_string[] = {
 	"Memory Request Completion Timeout",		 /* Bit Position 18 */
 };
 
-void pci_save_dpc_state(struct pci_dev *dev)
+int pci_save_dpc_state(struct pci_dev *dev)
 {
 	struct pci_cap_saved_state *save_state;
-	u16 *cap;
+	u16 ctl = 0;
+	int ret;
 
-	if (!pci_is_pcie(dev))
-		return;
+	if (!pci_is_pcie(dev) || !dev->dpc_cap ||
+	    !READ_ONCE(dev->dpc_save_required))
+		return 0;
 
 	save_state = pci_find_saved_ext_cap(dev, PCI_EXT_CAP_ID_DPC);
-	if (!save_state)
-		return;
+	if (!save_state || !save_state->staged ||
+	    save_state->cap.size != sizeof(u16)) {
+		pci_err(dev, "DPC save buffer not found in %s\n", __func__);
+		return -ENOMEM;
+	}
 
-	cap = (u16 *)&save_state->cap.data[0];
-	pci_read_config_word(dev, dev->dpc_cap + PCI_EXP_DPC_CTL, cap);
+	ret = pcibios_err_to_errno(
+		pci_read_config_word(dev, dev->dpc_cap + PCI_EXP_DPC_CTL, &ctl));
+	if (!ret && PCI_POSSIBLE_ERROR(ctl))
+		ret = -EIO;
+	if (ret)
+		return ret;
+
+	*(u16 *)save_state->staged = ctl;
+	save_state->staged_valid = true;
+	return 0;
 }
 
 void pci_restore_dpc_state(struct pci_dev *dev)
 {
 	struct pci_cap_saved_state *save_state;
-	u16 *cap;
+	unsigned long flags;
+	u16 ctl = 0;
+	bool valid = false;
 
-	if (!pci_is_pcie(dev))
+	if (!pci_is_pcie(dev) || !dev->dpc_cap)
 		return;
 
-	save_state = pci_find_saved_ext_cap(dev, PCI_EXT_CAP_ID_DPC);
-	if (!save_state)
-		return;
+	flags = pcie_aspm_l1ss_hw_lock_irqsave();
+	if (READ_ONCE(dev->dpc_save_required) && READ_ONCE(dev->dpc_saved)) {
+		save_state = pci_find_saved_ext_cap(dev, PCI_EXT_CAP_ID_DPC);
+		if (save_state && save_state->cap.size == sizeof(u16)) {
+			ctl = *(u16 *)&save_state->cap.data[0];
+			valid = true;
+		}
+	}
+	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
 
-	cap = (u16 *)&save_state->cap.data[0];
-	pci_write_config_word(dev, dev->dpc_cap + PCI_EXP_DPC_CTL, *cap);
+	if (valid)
+		pci_write_config_word(dev, dev->dpc_cap + PCI_EXP_DPC_CTL, ctl);
 }
 
 static DECLARE_WAIT_QUEUE_HEAD(dpc_completed_waitqueue);
@@ -438,23 +459,68 @@ void pci_dpc_init(struct pci_dev *pdev)
 	}
 }
 
-static void dpc_enable(struct pcie_device *dev)
+static int dpc_enable(struct pcie_device *dev)
 {
 	struct pci_dev *pdev = dev->port;
+	struct pci_cap_saved_state *save_state;
+	unsigned long flags;
 	int dpc = pdev->dpc_cap;
-	u16 ctl;
+	u16 ctl = 0, verify = 0;
+	int ret;
 
 	/*
 	 * Clear DPC Interrupt Status so we don't get an interrupt for an
 	 * old event when setting DPC Interrupt Enable.
 	 */
-	pci_write_config_word(pdev, dpc + PCI_EXP_DPC_STATUS,
-			      PCI_EXP_DPC_STATUS_INTERRUPT);
+	ret = pcibios_err_to_errno(
+		pci_write_config_word(pdev, dpc + PCI_EXP_DPC_STATUS,
+				      PCI_EXP_DPC_STATUS_INTERRUPT));
+	if (!ret)
+		ret = pcibios_err_to_errno(
+			pci_read_config_word(pdev, dpc + PCI_EXP_DPC_CTL, &ctl));
+	if (!ret && PCI_POSSIBLE_ERROR(ctl))
+		ret = -EIO;
+	if (!ret) {
+		ctl &= ~PCI_EXP_DPC_CTL_EN_MASK;
+		ctl |= PCI_EXP_DPC_CTL_EN_FATAL | PCI_EXP_DPC_CTL_INT_EN;
+		ret = pcibios_err_to_errno(
+			pci_write_config_word(pdev, dpc + PCI_EXP_DPC_CTL, ctl));
+	}
+	if (!ret) {
+		ret = pcibios_err_to_errno(
+			pci_read_config_word(pdev, dpc + PCI_EXP_DPC_CTL,
+					     &verify));
+		if (!ret && (PCI_POSSIBLE_ERROR(verify) ||
+			     (verify & (PCI_EXP_DPC_CTL_EN_MASK |
+					PCI_EXP_DPC_CTL_INT_EN)) !=
+			     (PCI_EXP_DPC_CTL_EN_FATAL |
+			      PCI_EXP_DPC_CTL_INT_EN)))
+			ret = -EIO;
+	}
 
-	pci_read_config_word(pdev, dpc + PCI_EXP_DPC_CTL, &ctl);
-	ctl &= ~PCI_EXP_DPC_CTL_EN_MASK;
-	ctl |= PCI_EXP_DPC_CTL_EN_FATAL | PCI_EXP_DPC_CTL_INT_EN;
-	pci_write_config_word(pdev, dpc + PCI_EXP_DPC_CTL, ctl);
+	/*
+	 * Serialize saved DPC control updates with pci_save_state(),
+	 * pci_restore_dpc_state(), and dpc_remove(). Refresh the owned saved
+	 * control word with the verified active configuration so a subsequent
+	 * AER slot_reset() never replays a disabled system-suspend snapshot;
+	 * invalidate the saved DPC state if enable verification fails.
+	 */
+	flags = pcie_aspm_l1ss_hw_lock_irqsave();
+	save_state = pci_find_saved_ext_cap(pdev, PCI_EXT_CAP_ID_DPC);
+	if (ret || !save_state || save_state->cap.size != sizeof(u16)) {
+		WRITE_ONCE(pdev->dpc_saved, 0);
+		if (save_state)
+			save_state->staged_valid = false;
+	} else if (READ_ONCE(pdev->dpc_save_required)) {
+		*(u16 *)&save_state->cap.data[0] = verify;
+		WRITE_ONCE(pdev->dpc_saved, 1);
+	}
+	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+
+	if (ret)
+		pci_err(pdev, "failed to verify DPC enable (%d, ctl=%#06x)\n",
+			ret, verify);
+	return ret;
 }
 
 static void dpc_disable(struct pcie_device *dev)
@@ -474,6 +540,7 @@ static int dpc_probe(struct pcie_device *dev)
 {
 	struct pci_dev *pdev = dev->port;
 	struct device *device = &dev->device;
+	struct pci_cap_saved_state *save_state;
 	int status;
 	u16 cap;
 
@@ -489,8 +556,32 @@ static int dpc_probe(struct pcie_device *dev)
 		return status;
 	}
 
+	save_state = pci_find_saved_ext_cap(pdev, PCI_EXT_CAP_ID_DPC);
+	if (!save_state) {
+		status = pci_add_ext_cap_save_buffer(pdev, PCI_EXT_CAP_ID_DPC,
+						     sizeof(u16));
+		if (status) {
+			pci_err(pdev, "unable to allocate DPC save buffer (%d)\n",
+				status);
+			return status;
+		}
+		save_state = pci_find_saved_ext_cap(pdev, PCI_EXT_CAP_ID_DPC);
+	}
+	if (!save_state || !save_state->staged ||
+	    save_state->cap.size != sizeof(u16)) {
+		pci_err(pdev, "DPC save buffer unavailable or invalid\n");
+		return -ENOMEM;
+	}
+
+	WRITE_ONCE(pdev->dpc_saved, 0);
 	pci_read_config_word(pdev, pdev->dpc_cap + PCI_EXP_DPC_CAP, &cap);
-	dpc_enable(dev);
+	WRITE_ONCE(pdev->dpc_save_required, 1);
+	status = dpc_enable(dev);
+	if (status) {
+		WRITE_ONCE(pdev->dpc_save_required, 0);
+		WRITE_ONCE(pdev->dpc_saved, 0);
+		return status;
+	}
 
 	pci_info(pdev, "enabled with IRQ %d\n", dev->irq);
 	pci_info(pdev, "error containment capabilities: Int Msg #%d, RPExt%c PoisonedTLP%c SwTrigger%c RP PIO Log %d, DL_ActiveErr%c\n",
@@ -499,8 +590,7 @@ static int dpc_probe(struct pcie_device *dev)
 		 FLAG(cap, PCI_EXP_DPC_CAP_SW_TRIGGER), pdev->dpc_rp_log_size,
 		 FLAG(cap, PCI_EXP_DPC_CAP_DL_ACTIVE));
 
-	pci_add_ext_cap_save_buffer(pdev, PCI_EXT_CAP_ID_DPC, sizeof(u16));
-	return status;
+	return 0;
 }
 
 static int dpc_suspend(struct pcie_device *dev)
@@ -511,12 +601,24 @@ static int dpc_suspend(struct pcie_device *dev)
 
 static int dpc_resume(struct pcie_device *dev)
 {
-	dpc_enable(dev);
-	return 0;
+	return dpc_enable(dev);
 }
 
 static void dpc_remove(struct pcie_device *dev)
 {
+	struct pci_dev *pdev = dev->port;
+	struct pci_cap_saved_state *save_state;
+	unsigned long flags;
+
+	flags = pcie_aspm_l1ss_hw_lock_irqsave();
+	WRITE_ONCE(pdev->dpc_save_required, 0);
+	WRITE_ONCE(pdev->dpc_saved, 0);
+	save_state = pci_find_saved_ext_cap(pdev, PCI_EXT_CAP_ID_DPC);
+	if (save_state) {
+		save_state->staged_valid = false;
+		memset(save_state->cap.data, 0, save_state->cap.size);
+	}
+	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
 	dpc_disable(dev);
 }
 

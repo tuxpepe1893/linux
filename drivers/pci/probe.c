@@ -2927,6 +2927,7 @@ void pci_device_add(struct pci_dev *dev, struct pci_bus *bus)
 	 */
 	down_write(&pci_bus_sem);
 	list_add_tail(&dev->bus_list, &bus->devices);
+	pci_bus_topology_changed(bus);
 	up_write(&pci_bus_sem);
 
 	ret = pcibios_device_add(dev);

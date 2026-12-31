@@ -352,26 +352,57 @@ int pci_aer_clear_status(struct pci_dev *dev)
 	return pci_aer_raw_clear_status(dev);
 }
 
-void pci_save_aer_state(struct pci_dev *dev)
+int pci_save_aer_state(struct pci_dev *dev)
 {
 	int aer = dev->aer_cap;
 	struct pci_cap_saved_state *save_state;
 	u32 *cap;
+	int ret;
 
-	if (!aer)
-		return;
+	if (!aer && !dev->aer_save_required)
+		return 0;
 
 	save_state = pci_find_saved_ext_cap(dev, PCI_EXT_CAP_ID_ERR);
-	if (!save_state)
-		return;
+	if (!save_state || !save_state->staged) {
+		if (dev->aer_save_required) {
+			pci_err(dev, "AER save buffer not found in %s\n",
+				__func__);
+			return -ENOMEM;
+		}
+		return 0;
+	}
+	if (!aer)
+		return -EIO;
 
-	cap = &save_state->cap.data[0];
-	pci_read_config_dword(dev, aer + PCI_ERR_UNCOR_MASK, cap++);
-	pci_read_config_dword(dev, aer + PCI_ERR_UNCOR_SEVER, cap++);
-	pci_read_config_dword(dev, aer + PCI_ERR_COR_MASK, cap++);
-	pci_read_config_dword(dev, aer + PCI_ERR_CAP, cap++);
-	if (pcie_cap_has_rtctl(dev))
-		pci_read_config_dword(dev, aer + PCI_ERR_ROOT_COMMAND, cap++);
+	cap = (u32 *)save_state->staged;
+	ret = pcibios_err_to_errno(
+		pci_read_config_dword(dev, aer + PCI_ERR_UNCOR_MASK, &cap[0]));
+	if (!ret)
+		ret = pcibios_err_to_errno(
+			pci_read_config_dword(dev, aer + PCI_ERR_UNCOR_SEVER,
+					      &cap[1]));
+	if (!ret)
+		ret = pcibios_err_to_errno(
+			pci_read_config_dword(dev, aer + PCI_ERR_COR_MASK,
+					      &cap[2]));
+	if (!ret) {
+		ret = pcibios_err_to_errno(
+			pci_read_config_dword(dev, aer + PCI_ERR_CAP, &cap[3]));
+		if (!ret && PCI_POSSIBLE_ERROR(cap[3]))
+			ret = -EIO;
+	}
+	if (!ret && pcie_cap_has_rtctl(dev)) {
+		ret = pcibios_err_to_errno(
+			pci_read_config_dword(dev, aer + PCI_ERR_ROOT_COMMAND,
+					      &cap[4]));
+		if (!ret && PCI_POSSIBLE_ERROR(cap[4]))
+			ret = -EIO;
+	}
+	if (ret)
+		return ret;
+
+	save_state->staged_valid = true;
+	return 0;
 }
 
 void pci_restore_aer_state(struct pci_dev *dev)
@@ -404,6 +435,7 @@ void pci_aer_init(struct pci_dev *dev)
 	if (!dev->aer_cap)
 		return;
 
+	dev->aer_save_required = 1;
 	dev->aer_info = kzalloc_obj(*dev->aer_info);
 	if (!dev->aer_info) {
 		dev->aer_cap = 0;
@@ -422,7 +454,9 @@ void pci_aer_init(struct pci_dev *dev)
 	 * 7.8.4.9).
 	 */
 	n = pcie_cap_has_rtctl(dev) ? 5 : 4;
-	pci_add_ext_cap_save_buffer(dev, PCI_EXT_CAP_ID_ERR, sizeof(u32) * n);
+	if (pci_add_ext_cap_save_buffer(dev, PCI_EXT_CAP_ID_ERR,
+					sizeof(u32) * n))
+		pci_err(dev, "unable to allocate AER save buffer\n");
 
 	/*
 	 * Advisory Non-Fatal Errors are masked by default (PCIe r7.0, sec

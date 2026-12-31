@@ -712,7 +712,15 @@ static int pcie_portdrv_probe(struct pci_dev *dev,
 	if (status)
 		return status;
 
-	pci_save_state(dev);
+	status = pci_save_state(dev);
+	if (status) {
+		pci_err(dev,
+			"failed to save PCIe port state (%d); unwinding services\n",
+			status);
+		pcie_port_device_remove(dev);
+		pci_disable_device(dev);
+		return status;
+	}
 
 	dev_pm_set_driver_flags(&dev->dev, DPM_FLAG_NO_DIRECT_COMPLETE |
 					   DPM_FLAG_SMART_SUSPEND);
@@ -768,9 +776,31 @@ static pci_ers_result_t pcie_portdrv_error_detected(struct pci_dev *dev,
 static pci_ers_result_t pcie_portdrv_slot_reset(struct pci_dev *dev)
 {
 	size_t off = offsetof(struct pcie_port_service_driver, slot_reset);
+	u16 saved_cmd, req_mask, cur_cmd = 0;
+	int err;
+
+	if (!READ_ONCE(dev->saved_state_valid) || pci_channel_offline(dev)) {
+		pci_err(dev,
+			"cannot recover PCIe port after slot reset: saved state unavailable\n");
+		return PCI_ERS_RESULT_DISCONNECT;
+	}
+
 	device_for_each_child(&dev->dev, &off, pcie_port_device_iter);
 
 	pci_restore_state(dev);
+
+	saved_cmd = dev->saved_config_space[PCI_COMMAND / 4] & 0xffff;
+	req_mask = saved_cmd & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+				PCI_COMMAND_MASTER);
+	err = pcibios_err_to_errno(
+		pci_read_config_word(dev, PCI_COMMAND, &cur_cmd));
+	if (err || PCI_POSSIBLE_ERROR(cur_cmd) ||
+	    (cur_cmd & req_mask) != req_mask) {
+		pci_err(dev,
+			"PCIe port restore verification failed after slot reset (%d, expected mask %#06x, got %#06x)\n",
+			err, req_mask, cur_cmd);
+		return PCI_ERS_RESULT_DISCONNECT;
+	}
 	return PCI_ERS_RESULT_RECOVERED;
 }
 

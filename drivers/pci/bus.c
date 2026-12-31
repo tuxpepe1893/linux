@@ -358,7 +358,9 @@ void pci_bus_add_device(struct pci_dev *dev)
 	pci_bridge_d3_update(dev);
 
 	/* Save config space for error recoverability */
-	pci_save_state(dev);
+	if (pci_save_state(dev))
+		pci_warn(dev,
+			 "failed to save initial PCI state for error recovery\n");
 
 	/*
 	 * Enable runtime PM, which potentially allows the device to

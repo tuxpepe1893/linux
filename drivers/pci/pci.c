@@ -1083,12 +1083,25 @@ void pci_enable_acs(struct pci_dev *dev)
  * Restore the BAR values for a given device, so as to make it
  * accessible by its driver.
  */
-static void pci_restore_bars(struct pci_dev *dev)
+void pci_restore_bars(struct pci_dev *dev)
 {
 	int i;
 
 	for (i = 0; i < PCI_BRIDGE_RESOURCES; i++)
 		pci_update_resource(dev, i);
+}
+
+int pci_restore_bars_checked(struct pci_dev *dev)
+{
+	int i, ret = 0;
+
+	for (i = 0; i < PCI_BRIDGE_RESOURCES; i++) {
+		int r = pci_update_resource_checked(dev, i);
+
+		if (r && !ret)
+			ret = r;
+	}
+	return ret;
 }
 
 static inline bool platform_pci_power_manageable(struct pci_dev *dev)
@@ -1164,6 +1177,25 @@ void platform_pci_remove_wake(struct pci_dev *dev)
 	pci_remove_of_wake_gpio(dev);
 }
 
+/*
+ * Config reads can fail transiently as the link returns.  Retrying only
+ * the read preserves the D3hot -> D0 transition's BAR restore requirement.
+ */
+static int pci_read_pmcsr_checked(struct pci_dev *dev, u16 *pmcsr, bool retry)
+{
+	int ret, retries = retry ? 2 : 0;
+
+	for (;;) {
+		ret = pcibios_err_to_errno(
+			pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, pmcsr));
+		if (!ret && !PCI_POSSIBLE_ERROR(*pmcsr))
+			return 0;
+		if (!retries-- || pci_channel_offline(dev))
+			return ret ?: -EIO;
+		udelay(10);
+	}
+}
+
 /**
  * pci_update_current_state - Read power state of given device and cache it
  * @dev: PCI device to handle.
@@ -1174,23 +1206,22 @@ void platform_pci_remove_wake(struct pci_dev *dev)
  * to detect accessibility of the register.  In case the platform firmware
  * reports an incorrect state or the device isn't power manageable by the
  * platform at all, we try to detect D3cold by testing accessibility of the
- * vendor ID in config space.
+ * PMCSR in config space.  Allow transient read failures when checking D0.
  */
 void pci_update_current_state(struct pci_dev *dev, pci_power_t state)
 {
 	if (platform_pci_get_power_state(dev) == PCI_D3cold) {
 		dev->current_state = PCI_D3cold;
 	} else if (dev->pm_cap) {
-		u16 pmcsr;
+		u16 pmcsr = 0;
 
-		pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr);
-		if (PCI_POSSIBLE_ERROR(pmcsr)) {
-			dev->current_state = PCI_D3cold;
+		if (pci_read_pmcsr_checked(dev, &pmcsr, state == PCI_D0)) {
+			WRITE_ONCE(dev->current_state, PCI_D3cold);
 			return;
 		}
-		dev->current_state = pmcsr & PCI_PM_CTRL_STATE_MASK;
+		WRITE_ONCE(dev->current_state, pmcsr & PCI_PM_CTRL_STATE_MASK);
 	} else {
-		dev->current_state = state;
+		WRITE_ONCE(dev->current_state, state);
 	}
 }
 
@@ -1377,12 +1408,12 @@ int pci_power_up(struct pci_dev *dev)
 		return -EIO;
 	}
 
-	pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr);
-	if (PCI_POSSIBLE_ERROR(pmcsr)) {
+	ret = pci_read_pmcsr_checked(dev, &pmcsr, true);
+	if (ret) {
 		pci_err(dev, "Unable to change power state from %s to D0, device inaccessible\n",
 			pci_power_name(dev->current_state));
-		dev->current_state = PCI_D3cold;
-		return -EIO;
+		WRITE_ONCE(dev->current_state, PCI_D3cold);
+		return ret;
 	}
 
 	state = pmcsr & PCI_PM_CTRL_STATE_MASK;
@@ -1397,7 +1428,12 @@ int pci_power_up(struct pci_dev *dev)
 	 * Force the entire word to 0. This doesn't affect PME_Status, disables
 	 * PME_En, and sets PowerState to 0.
 	 */
-	pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, 0);
+	ret = pcibios_err_to_errno(
+		pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, 0));
+	if (ret) {
+		WRITE_ONCE(dev->current_state, PCI_D3cold);
+		return ret;
+	}
 
 	/* Mandatory transition delays; see PCI PM 1.2. */
 	if (state == PCI_D3hot) {
@@ -1406,7 +1442,7 @@ int pci_power_up(struct pci_dev *dev)
 			ret = pci_dev_wait(dev, "power up D3hot->D0uninitialized",
 					   PCIE_RESET_READY_POLL_MS);
 			if (ret) {
-				dev->current_state = PCI_D3cold;
+				WRITE_ONCE(dev->current_state, PCI_D3cold);
 				return -EIO;
 			}
 		}
@@ -1414,8 +1450,22 @@ int pci_power_up(struct pci_dev *dev)
 		udelay(PCI_PM_D2_DELAY);
 	}
 
+	ret = pci_read_pmcsr_checked(dev, &pmcsr, true);
+	if (ret) {
+		WRITE_ONCE(dev->current_state, PCI_D3cold);
+		return ret;
+	}
+
+	state = pmcsr & PCI_PM_CTRL_STATE_MASK;
+	if (state != PCI_D0) {
+		WRITE_ONCE(dev->current_state, state);
+		pci_info_ratelimited(dev, "Refused to change power state from %s to D0\n",
+				     pci_power_name(state));
+		return -EIO;
+	}
+
 end:
-	dev->current_state = PCI_D0;
+	WRITE_ONCE(dev->current_state, PCI_D0);
 	if (need_restore)
 		return 1;
 
@@ -1442,9 +1492,16 @@ void pci_pm_notify_state_change(struct pci_dev *dev, bool locked)
 	if (dev->current_state != PCI_D0)
 		return;
 
-	if (dev->bus && dev->bus->self)
+	if (dev->bus && dev->bus->self) {
 		pcie_aspm_pm_state_change(dev->bus->self, locked);
+		if (READ_ONCE(dev->bus->self->l1ss_unmanaged_restore_pending) &&
+		    !READ_ONCE(dev->bus->self->l1ss_reset_count))
+			pcie_aspm_pm_state_change_deferred(dev->bus->self);
+	}
 	pcie_aspm_pm_state_change(dev, locked);
+	if (READ_ONCE(dev->l1ss_unmanaged_restore_pending) &&
+	    !READ_ONCE(dev->l1ss_reset_count))
+		pcie_aspm_pm_state_change_deferred(dev);
 	pci_pm_notify_host(dev);
 }
 
@@ -1480,18 +1537,31 @@ void pci_pm_notify_resume(struct pci_dev *dev)
  */
 static int pci_set_full_power_state(struct pci_dev *dev, bool locked)
 {
-	u16 pmcsr;
-	int ret;
+	u16 pmcsr = 0;
+	int ret, read_ret;
 
 	ret = pci_power_up(dev);
 	if (ret < 0) {
-		if (dev->current_state == PCI_D0)
+		if (!dev->pm_cap && dev->current_state == PCI_D0)
 			return 0;
 
+		if (dev->bus && dev->bus->self)
+			pcie_aspm_pm_state_change(dev->bus->self, locked);
+		pcie_aspm_pm_state_change(dev, locked);
 		return ret;
 	}
 
-	pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr);
+	read_ret = pci_read_pmcsr_checked(dev, &pmcsr, true);
+	if (read_ret) {
+		WRITE_ONCE(dev->current_state, PCI_D3cold);
+		pci_err(dev, "Unable to verify D0 power state (%d, %#06x)\n",
+			read_ret, pmcsr);
+		if (dev->bus && dev->bus->self)
+			pcie_aspm_pm_state_change(dev->bus->self, locked);
+		pcie_aspm_pm_state_change(dev, locked);
+		return read_ret;
+	}
+
 	WRITE_ONCE(dev->current_state, pmcsr & PCI_PM_CTRL_STATE_MASK);
 	if (dev->current_state != PCI_D0) {
 		pci_info_ratelimited(dev, "Refused to change power state from %s to D0\n",
@@ -1513,12 +1583,16 @@ static int pci_set_full_power_state(struct pci_dev *dev, bool locked)
 		pci_restore_bars(dev);
 	}
 
-	if (dev->current_state == PCI_D0)
+	if (dev->current_state == PCI_D0) {
 		pci_pm_notify_state_change(dev, locked);
-	else if (dev->bus->self)
-		pcie_aspm_pm_state_change(dev->bus->self, locked);
+		return 0;
+	}
 
-	return 0;
+	if (dev->bus && dev->bus->self)
+		pcie_aspm_pm_state_change(dev->bus->self, locked);
+	pcie_aspm_pm_state_change(dev, locked);
+
+	return -EIO;
 }
 
 /**
@@ -1574,7 +1648,8 @@ static void __pci_bus_set_current_state(struct pci_bus *bus, pci_power_t state, 
 static int pci_set_low_power_state(struct pci_dev *dev, pci_power_t state, bool locked)
 {
 	unsigned long flags;
-	u16 pmcsr;
+	u16 pmcsr = 0;
+	int ret;
 
 	if (!dev->pm_cap)
 		return -EIO;
@@ -1600,13 +1675,14 @@ static int pci_set_low_power_state(struct pci_dev *dev, pci_power_t state, bool 
 	if (dev->current_state == state)
 		return 0;
 
-	pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr);
-	if (PCI_POSSIBLE_ERROR(pmcsr)) {
+	ret = pcibios_err_to_errno(
+		pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr));
+	if (ret || PCI_POSSIBLE_ERROR(pmcsr)) {
 		pci_err(dev, "Unable to change power state from %s to %s, device inaccessible\n",
 			pci_power_name(dev->current_state),
 			pci_power_name(state));
-		dev->current_state = PCI_D3cold;
-		return -EIO;
+		WRITE_ONCE(dev->current_state, PCI_D3cold);
+		return ret ?: -EIO;
 	}
 
 	pmcsr &= ~PCI_PM_CTRL_STATE_MASK;
@@ -1619,8 +1695,13 @@ static int pci_set_low_power_state(struct pci_dev *dev, pci_power_t state, bool 
 	 */
 	flags = pcie_aspm_l1ss_hw_lock_irqsave();
 	WRITE_ONCE(dev->current_state, state);
-	pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, pmcsr);
+	ret = pcibios_err_to_errno(
+		pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, pmcsr));
 	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+	if (ret) {
+		pci_update_current_state(dev, PCI_D3cold);
+		return ret;
+	}
 
 	/* Mandatory power management transition delays; see PCI PM 1.2. */
 	if (state == PCI_D3hot)
@@ -1628,7 +1709,15 @@ static int pci_set_low_power_state(struct pci_dev *dev, pci_power_t state, bool 
 	else if (state == PCI_D2)
 		udelay(PCI_PM_D2_DELAY);
 
-	pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr);
+	ret = pcibios_err_to_errno(
+		pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr));
+	if (ret || PCI_POSSIBLE_ERROR(pmcsr)) {
+		WRITE_ONCE(dev->current_state, PCI_D3cold);
+		pci_err(dev, "Unable to verify power state %s (%d, PMCSR=%#06x)\n",
+			pci_power_name(state), ret, pmcsr);
+		return ret ?: -EIO;
+	}
+
 	WRITE_ONCE(dev->current_state, pmcsr & PCI_PM_CTRL_STATE_MASK);
 	if (dev->current_state != state) {
 		pci_info_ratelimited(dev, "Refused to change power state from %s to %s\n",
@@ -1636,6 +1725,7 @@ static int pci_set_low_power_state(struct pci_dev *dev, pci_power_t state, bool 
 				     pci_power_name(state));
 		if (dev->current_state == PCI_D0)
 			pci_pm_notify_state_change(dev, locked);
+		return -EIO;
 	}
 
 	return 0;
@@ -1752,67 +1842,211 @@ struct pci_cap_saved_state *pci_find_saved_ext_cap(struct pci_dev *dev, u16 cap)
 	return _pci_find_saved_cap(dev, cap, true);
 }
 
-static int pci_save_pcie_state(struct pci_dev *dev)
+static int pcie_cap_read_saved_word(struct pci_dev *dev, int pos, u16 *val)
 {
-	int i = 0;
-	struct pci_cap_saved_state *save_state;
+	int ret;
+
+	ret = pcibios_err_to_errno(pcie_capability_read_word(dev, pos, val));
+	if (!ret && PCI_POSSIBLE_ERROR(*val))
+		ret = -EIO;
+	if (!ret && pos == PCI_EXP_DEVCTL &&
+	    pci_pcie_type(dev) != PCI_EXP_TYPE_PCI_BRIDGE &&
+	    (*val & PCI_EXP_DEVCTL_BCR_FLR))
+		ret = -EIO;
+	return ret;
+}
+
+static int pci_save_pcie_state_commit(struct pci_dev *dev,
+				      const u32 saved_cfg[16])
+{
+	struct pci_cap_saved_state *save_state = NULL, *tmp;
 	unsigned long flags;
+	u16 regs[7] = { 0 };
+	u32 ltr_val = 0, l1ss_vals[4] = { 0 };
+	bool has_ltr = false, has_l1ss = false;
 	u16 *cap;
+	int ret = 0, lnkctl_ret = 0, devctl2_ret = 0, ltr_ret = 0, l1ss_ret = 0;
 
-	if (!pci_is_pcie(dev))
-		return 0;
+	if (pci_is_pcie(dev)) {
+		save_state = pci_find_saved_cap(dev, PCI_CAP_ID_EXP);
+		if (!save_state) {
+			pci_err(dev, "buffer not found in %s\n", __func__);
+			return -ENOMEM;
+		}
 
-	save_state = pci_find_saved_cap(dev, PCI_CAP_ID_EXP);
-	if (!save_state) {
-		pci_err(dev, "buffer not found in %s\n", __func__);
-		return -ENOMEM;
+		/*
+		 * Stage and validate every implemented PCIe control register
+		 * before committing so an inaccessible endpoint (0xffff) or
+		 * bus error never writes invalid bits (e.g. BCR_FLR) or mixes
+		 * snapshot generations.
+		 */
+		ret = pcie_cap_read_saved_word(dev, PCI_EXP_DEVCTL, &regs[0]);
+		if (!ret)
+			ret = pcie_cap_read_saved_word(dev, PCI_EXP_SLTCTL,
+						       &regs[2]);
+		if (!ret)
+			ret = pcie_cap_read_saved_word(dev, PCI_EXP_RTCTL,
+						       &regs[3]);
+		if (!ret)
+			ret = pcie_cap_read_saved_word(dev, PCI_EXP_LNKCTL2,
+						       &regs[5]);
+		if (!ret)
+			ret = pcie_cap_read_saved_word(dev, PCI_EXP_SLTCTL2,
+						       &regs[6]);
+		if (ret) {
+			pci_warn(dev, "failed to save PCIe control registers (%d)\n",
+				 ret);
+			return ret;
+		}
 	}
 
-	cap = (u16 *)&save_state->cap.data[0];
-	pcie_capability_read_word(dev, PCI_EXP_DEVCTL, &cap[i++]);
 	/*
-	 * Snapshot LNKCTL and L1SS together under aspm_l1ss_hw_lock so a
-	 * concurrent L1SS programming sequence cannot expose transient
-	 * ASPM-disabled LNKCTL bits.
+	 * Snapshot LNKCTL, DEVCTL2, LTR, and L1SS together under
+	 * aspm_l1ss_hw_lock, then commit the complete snapshot (standard
+	 * header + all staged capability buffers + validity flags) atomically
+	 * only when every save succeeded.
 	 */
 	flags = pcie_aspm_l1ss_hw_lock_irqsave();
-	pcie_capability_read_word(dev, PCI_EXP_LNKCTL, &cap[i++]);
-	pci_save_aspm_l1ss_state_locked(dev);
-	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
-	pcie_capability_read_word(dev, PCI_EXP_SLTCTL, &cap[i++]);
-	pcie_capability_read_word(dev, PCI_EXP_RTCTL,  &cap[i++]);
-	pcie_capability_read_word(dev, PCI_EXP_DEVCTL2, &cap[i++]);
-	pcie_capability_read_word(dev, PCI_EXP_LNKCTL2, &cap[i++]);
-	pcie_capability_read_word(dev, PCI_EXP_SLTCTL2, &cap[i++]);
+	if (pci_is_pcie(dev)) {
+		lnkctl_ret = pcie_cap_read_saved_word(dev, PCI_EXP_LNKCTL,
+						      &regs[1]);
+		if (!lnkctl_ret)
+			devctl2_ret = pcie_cap_read_saved_word(dev,
+							       PCI_EXP_DEVCTL2,
+							       &regs[4]);
+		if (!lnkctl_ret && !devctl2_ret)
+			ltr_ret = pci_read_ltr_state_locked(dev, &ltr_val,
+							    &has_ltr);
+		if (!lnkctl_ret && !devctl2_ret && !ltr_ret)
+			l1ss_ret = pci_read_aspm_l1ss_state_locked(dev,
+								   l1ss_vals,
+								   &has_l1ss);
+		if (lnkctl_ret || devctl2_ret || ltr_ret || l1ss_ret) {
+			pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+			if (lnkctl_ret) {
+				pci_warn(dev, "failed to save PCIe LNKCTL (%d, %#06x)\n",
+					 lnkctl_ret, regs[1]);
+				return lnkctl_ret;
+			}
+			if (devctl2_ret) {
+				pci_warn(dev, "failed to save PCIe DEVCTL2 (%d, %#06x)\n",
+					 devctl2_ret, regs[4]);
+				return devctl2_ret;
+			}
+			if (ltr_ret) {
+				pci_warn(dev, "failed to save PCIe LTR (%d)\n",
+					 ltr_ret);
+				return ltr_ret;
+			}
+			pci_warn(dev, "failed to save PCIe L1SS (%d)\n",
+				 l1ss_ret);
+			return l1ss_ret;
+		}
 
-	pci_save_ltr_state(dev);
+		cap = (u16 *)&save_state->cap.data[0];
+		/*
+		 * While LTR latency or DEVCTL2 restore is pending, LTR_EN may
+		 * be masked or missing in hardware; preserve the desired saved
+		 * LTR_EN bit so an ordinary save does not lose it before
+		 * deferred recovery.
+		 */
+		if ((READ_ONCE(dev->ltr_lat_restore_pending) ||
+		     READ_ONCE(dev->ltr_devctl2_restore_pending)) &&
+		    READ_ONCE(dev->devctl2_saved))
+			regs[4] = (regs[4] & ~PCI_EXP_DEVCTL2_LTR_EN) |
+				  (cap[4] & PCI_EXP_DEVCTL2_LTR_EN);
+		/*
+		 * reset_done() can save an unmanaged link before LTR recovery.
+		 * Keep each partner's intended L1.2 enable while saving the
+		 * current timing and other enables.  Explicit sleep teardown
+		 * uses its own snapshot path.
+		 */
+		if (has_l1ss && READ_ONCE(dev->l1ss_restore_failed) &&
+		    READ_ONCE(dev->bus->self->l1ss_unmanaged_restore_pending) &&
+		    READ_ONCE(dev->l1ss_timing_saved) &&
+		    READ_ONCE(dev->bus->self->l1ss_timing_saved)) {
+			struct pci_cap_saved_state *cl, *pl;
+			u32 mask = PCI_L1SS_CTL1_ASPM_L1_2;
+
+			cl = pci_find_saved_ext_cap(dev, PCI_EXT_CAP_ID_L1SS);
+			pl = pci_find_saved_ext_cap(dev->bus->self, PCI_EXT_CAP_ID_L1SS);
+			if (cl && pl) {
+				l1ss_vals[1] = (l1ss_vals[1] & ~mask) | (cl->cap.data[1] & mask);
+				l1ss_vals[3] = (l1ss_vals[3] & ~mask) | (pl->cap.data[1] & mask);
+			}
+		}
+		/*
+		 * While L1SS timing or unmanaged multifunction restore is
+		 * pending, ASPM may be suppressed in hardware; give a valid
+		 * pre-disable unmanaged cache precedence, otherwise preserve
+		 * the saved ASPMC bits so deferred recovery keeps the intended
+		 * state.
+		 */
+		if (pci_aspm_unmanaged_cache_valid(dev)) {
+			regs[1] = (regs[1] & ~PCI_EXP_LNKCTL_ASPMC) |
+				  (READ_ONCE(dev->aspm_unmanaged_saved_aspmc) &
+				   PCI_EXP_LNKCTL_ASPMC);
+		} else if ((READ_ONCE(dev->l1ss_timing_failed) ||
+			    READ_ONCE(dev->l1ss_unmanaged_restore_pending) ||
+			    (dev->bus && dev->bus->self &&
+			     READ_ONCE(dev->bus->self->l1ss_unmanaged_restore_pending))) &&
+			   READ_ONCE(dev->lnkctl_saved)) {
+			regs[1] = (regs[1] & ~PCI_EXP_LNKCTL_ASPMC) |
+				  (cap[1] & PCI_EXP_LNKCTL_ASPMC);
+		}
+		memcpy(cap, regs, sizeof(regs));
+		if (has_ltr)
+			pci_commit_ltr_state_locked(dev, ltr_val);
+		if (has_l1ss)
+			pci_commit_aspm_l1ss_state_vals_locked(dev, l1ss_vals);
+		WRITE_ONCE(dev->lnkctl_saved, 1);
+		WRITE_ONCE(dev->devctl2_saved, 1);
+		pcie_aspm_devctl2_saved_locked(dev);
+	}
+
+	hlist_for_each_entry(tmp, &dev->saved_cap_space, next) {
+		if (tmp->staged_valid && tmp->staged) {
+			memcpy(tmp->cap.data, tmp->staged, tmp->cap.size);
+			tmp->staged_valid = false;
+#ifdef CONFIG_PCIE_DPC
+			if (tmp->cap.cap_extended &&
+			    tmp->cap.cap_nr == PCI_EXT_CAP_ID_DPC &&
+			    READ_ONCE(dev->dpc_save_required))
+				WRITE_ONCE(dev->dpc_saved, 1);
+#endif
+		}
+	}
+	memcpy(dev->saved_config_space, saved_cfg, sizeof(dev->saved_config_space));
+	WRITE_ONCE(dev->saved_state_valid, 1);
+	dev->state_saved = true;
+	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
 
 	return 0;
 }
 
 static void pci_restore_pcie_state(struct pci_dev *dev)
 {
-	int i = 0;
 	struct pci_cap_saved_state *save_state;
+	struct pci_dev *parent = dev->bus ? dev->bus->self : NULL;
 	unsigned long flags;
-	u16 *cap;
-
-	/*
-	 * Restore max latencies (in the LTR capability) before enabling
-	 * LTR itself in PCI_EXP_DEVCTL2.
-	 */
-	pci_restore_ltr_state(dev);
-
-	/*
-	 * Serialize the complete L1SS + LNKCTL restore sequence against
-	 * concurrent ASPM / L1SS programming in both CONFIG_PCIEASPM=y and =n.
-	 */
-	flags = pcie_aspm_l1ss_hw_lock_irqsave();
-	pci_restore_aspm_l1ss_state_locked(dev);
+	u16 *cap, lnkctl;
+	bool parent_aspm_missing = false;
+	bool lnkctl_uninitialized = false;
+	int bridge_ltr_ret = 0;
+	int ltr_ret = 0, devctl2_ret = 0, lnkctl_ret = 0, r;
 
 	save_state = pci_find_saved_cap(dev, PCI_CAP_ID_EXP);
 	if (!save_state) {
+		flags = pcie_aspm_l1ss_hw_lock_irqsave();
+		ltr_ret = pci_restore_ltr_state_locked(dev);
+		WRITE_ONCE(dev->devctl2_restored, 0);
+		if (ltr_ret)
+			pci_restore_ltr_failed_locked(dev);
+		pci_restore_aspm_l1ss_state_locked(dev);
 		pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+		if (ltr_ret)
+			pci_warn(dev, "failed to restore PCIe LTR (%d)\n",
+				 ltr_ret);
 		return;
 	}
 
@@ -1821,17 +2055,112 @@ static void pci_restore_pcie_state(struct pci_dev *dev)
 	 * Check and re-configure the bit here before restoring device.
 	 * PCIe r5.0, sec 7.5.3.16.
 	 */
-	pci_bridge_reconfigure_ltr(dev);
+	bridge_ltr_ret = pci_bridge_reconfigure_ltr(dev);
 
 	cap = (u16 *)&save_state->cap.data[0];
-	pcie_capability_write_word(dev, PCI_EXP_DEVCTL, cap[i++]);
-	pcie_capability_write_word(dev, PCI_EXP_LNKCTL, cap[i++]);
+	pcie_capability_write_word(dev, PCI_EXP_DEVCTL, cap[0]);
+	pcie_capability_write_word(dev, PCI_EXP_SLTCTL, cap[2]);
+	pcie_capability_write_word(dev, PCI_EXP_RTCTL, cap[3]);
+	pcie_capability_write_word(dev, PCI_EXP_LNKCTL2, cap[5]);
+	pcie_capability_write_word(dev, PCI_EXP_SLTCTL2, cap[6]);
+
+	/*
+	 * Serialize LTR max-latency restoration, DEVCTL2 (including LTR_EN)
+	 * restoration, validity publication, L1SS restoration, and final
+	 * LNKCTL programming under aspm_l1ss_hw_lock in both CONFIG_PCIEASPM=y
+	 * and =n (PCIe r6.0, sec 5.5.4). Mask LTR_EN while LTR latency
+	 * restoration or upstream bridge LTR reconfiguration remains pending
+	 * so LTR is never enabled against reset-default latency or disabled
+	 * upstream LTR.
+	 */
+	flags = pcie_aspm_l1ss_hw_lock_irqsave();
+	ltr_ret = pci_restore_ltr_state_locked(dev);
+	WRITE_ONCE(dev->devctl2_restored, 0);
+	if (READ_ONCE(dev->devctl2_saved)) {
+		u16 devctl2 = cap[4];
+		u16 cur_devctl2 = 0;
+		bool want_ltr = !!(cap[4] & PCI_EXP_DEVCTL2_LTR_EN);
+		bool lat_pending = READ_ONCE(dev->ltr_lat_restore_pending);
+		bool mask_ltr = want_ltr &&
+				(lat_pending || bridge_ltr_ret ||
+				 !pcie_aspm_upstream_ltr_ready_locked(dev));
+
+		if (mask_ltr)
+			devctl2 &= ~PCI_EXP_DEVCTL2_LTR_EN;
+		devctl2_ret = pcibios_err_to_errno(
+			pcie_capability_write_word(dev, PCI_EXP_DEVCTL2,
+						   devctl2));
+		if (!devctl2_ret && !mask_ltr && want_ltr) {
+			devctl2_ret = pcibios_err_to_errno(
+				pcie_capability_read_word(dev, PCI_EXP_DEVCTL2,
+							  &cur_devctl2));
+			if (!devctl2_ret &&
+			    (PCI_POSSIBLE_ERROR(cur_devctl2) ||
+			     !(cur_devctl2 & PCI_EXP_DEVCTL2_LTR_EN)))
+				devctl2_ret = -EIO;
+		}
+		if (devctl2_ret) {
+			if (want_ltr)
+				WRITE_ONCE(dev->ltr_devctl2_restore_pending, 1);
+		} else if (mask_ltr) {
+			WRITE_ONCE(dev->ltr_devctl2_restore_pending, 1);
+		} else {
+			WRITE_ONCE(dev->ltr_devctl2_restore_pending, 0);
+			WRITE_ONCE(dev->devctl2_restored, 1);
+			if (!ltr_ret)
+				WRITE_ONCE(dev->ltr_restore_failed, 0);
+		}
+	}
+	if (ltr_ret ||
+	    (READ_ONCE(dev->devctl2_saved) &&
+	     (cap[4] & PCI_EXP_DEVCTL2_LTR_EN) &&
+	     (devctl2_ret || bridge_ltr_ret ||
+	      READ_ONCE(dev->ltr_devctl2_restore_pending))))
+		pci_restore_ltr_failed_locked(dev);
+
+	pci_restore_aspm_l1ss_state_locked(dev);
+
+	if (!READ_ONCE(dev->lnkctl_saved)) {
+		lnkctl_uninitialized = true;
+		pci_restore_aspm_lnkctl_failed_locked(dev);
+	} else {
+		lnkctl = cap[1];
+		if (READ_ONCE(dev->l1ss_timing_failed) ||
+		    (parent && READ_ONCE(parent->l1ss_timing_failed))) {
+			lnkctl &= ~PCI_EXP_LNKCTL_ASPMC;
+		} else if (parent && !pcie_downstream_port(dev) &&
+			   (lnkctl & PCI_EXP_LNKCTL_ASPM_L1)) {
+			u16 plnkctl = 0;
+
+			if (pcie_capability_read_word(parent, PCI_EXP_LNKCTL,
+						      &plnkctl) ||
+			    PCI_POSSIBLE_ERROR(plnkctl)) {
+				lnkctl &= ~PCI_EXP_LNKCTL_ASPMC;
+				lnkctl_ret = -EIO;
+			} else if (!(plnkctl & PCI_EXP_LNKCTL_ASPM_L1)) {
+				lnkctl &= ~PCI_EXP_LNKCTL_ASPMC;
+				parent_aspm_missing = true;
+			}
+		}
+		r = pcibios_err_to_errno(
+			pcie_capability_write_word(dev, PCI_EXP_LNKCTL, lnkctl));
+		if (!lnkctl_ret)
+			lnkctl_ret = r;
+		if (lnkctl_ret || parent_aspm_missing)
+			pci_restore_aspm_lnkctl_failed_locked(dev);
+	}
 	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
-	pcie_capability_write_word(dev, PCI_EXP_SLTCTL, cap[i++]);
-	pcie_capability_write_word(dev, PCI_EXP_RTCTL, cap[i++]);
-	pcie_capability_write_word(dev, PCI_EXP_DEVCTL2, cap[i++]);
-	pcie_capability_write_word(dev, PCI_EXP_LNKCTL2, cap[i++]);
-	pcie_capability_write_word(dev, PCI_EXP_SLTCTL2, cap[i++]);
+
+	if (ltr_ret)
+		pci_warn(dev, "failed to restore PCIe LTR (%d)\n", ltr_ret);
+	if (devctl2_ret)
+		pci_warn(dev, "failed to restore PCIe DEVCTL2 (%d)\n",
+			 devctl2_ret);
+	if (lnkctl_ret)
+		pci_warn(dev, "failed to restore PCIe LNKCTL (%d)\n",
+			 lnkctl_ret);
+	else if (lnkctl_uninitialized)
+		pci_warn(dev, "skipping PCIe LNKCTL restore: no valid saved snapshot\n");
 }
 
 /*
@@ -1854,22 +2183,30 @@ static void pcie_update_saved_devctl(struct pci_dev *dev, u16 clear, u16 set)
 
 static int pci_save_pcix_state(struct pci_dev *dev)
 {
-	int pos;
+	int pos, ret;
+	u16 cmd = 0;
 	struct pci_cap_saved_state *save_state;
 
-	pos = pci_find_capability(dev, PCI_CAP_ID_PCIX);
-	if (!pos)
-		return 0;
-
 	save_state = pci_find_saved_cap(dev, PCI_CAP_ID_PCIX);
-	if (!save_state) {
+	pos = pci_find_capability(dev, PCI_CAP_ID_PCIX);
+	if (!save_state && !pos)
+		return 0;
+	if (!save_state || !save_state->staged) {
 		pci_err(dev, "buffer not found in %s\n", __func__);
 		return -ENOMEM;
 	}
+	if (!pos)
+		return -EIO;
 
-	pci_read_config_word(dev, pos + PCI_X_CMD,
-			     (u16 *)save_state->cap.data);
+	ret = pcibios_err_to_errno(
+		pci_read_config_word(dev, pos + PCI_X_CMD, &cmd));
+	if (!ret && PCI_POSSIBLE_ERROR(cmd))
+		ret = -EIO;
+	if (ret)
+		return ret;
 
+	*(u16 *)save_state->staged = cmd;
+	save_state->staged_valid = true;
 	return 0;
 }
 
@@ -1895,28 +2232,74 @@ static void pci_restore_pcix_state(struct pci_dev *dev)
  */
 int pci_save_state(struct pci_dev *dev)
 {
+	struct pci_cap_saved_state *tmp;
+	u32 saved_cfg[16];
+	u16 vendor, device, cmd;
+	u8 hdr_type;
 	int i;
-	/* XXX: 100% dword access ok here? */
+
+	dev->state_saved = false;
+
+	hlist_for_each_entry(tmp, &dev->saved_cap_space, next)
+		tmp->staged_valid = false;
+
+	/*
+	 * Stage standard config header reads and validate identity/command
+	 * registers (without rejecting legitimate all-ones BARs) before
+	 * mutating any active save buffer.
+	 */
 	for (i = 0; i < 16; i++) {
-		pci_read_config_dword(dev, i * 4, &dev->saved_config_space[i]);
+		int err = pcibios_err_to_errno(
+			pci_read_config_dword(dev, i * 4, &saved_cfg[i]));
+		if (err)
+			return err;
 		pci_dbg(dev, "save config %#04x: %#010x\n",
-			i * 4, dev->saved_config_space[i]);
+			i * 4, saved_cfg[i]);
 	}
-	dev->state_saved = true;
 
-	i = pci_save_pcie_state(dev);
-	if (i != 0)
-		return i;
+	vendor = saved_cfg[0] & 0xffff;
+	device = (saved_cfg[0] >> 16) & 0xffff;
+	cmd = saved_cfg[1] & 0xffff;
+	hdr_type = (saved_cfg[3] >> 16) & 0x7f;
+	if ((!dev->is_virtfn &&
+	     (PCI_POSSIBLE_ERROR(vendor) ||
+	      PCI_POSSIBLE_ERROR(device) ||
+	      (dev->vendor &&
+	       (vendor != dev->vendor || device != dev->device)))) ||
+	    PCI_POSSIBLE_ERROR(cmd) ||
+	    PCI_POSSIBLE_ERROR(saved_cfg[3]) ||
+	    hdr_type != dev->hdr_type) {
+		pci_warn(dev, "failed to save PCI header: invalid identity/cmd (%04x:%04x cmd=%#06x)\n",
+			 vendor, device, cmd);
+		return -EIO;
+	}
 
+	/* Stage all fallible capability saves before atomic commit. */
 	i = pci_save_pcix_state(dev);
 	if (i != 0)
 		return i;
 
-	pci_save_dpc_state(dev);
-	pci_save_aer_state(dev);
-	pci_save_ptm_state(dev);
-	pci_save_tph_state(dev);
-	return pci_save_vc_state(dev);
+	i = pci_save_vc_state(dev);
+	if (i != 0)
+		return i;
+
+	i = pci_save_dpc_state(dev);
+	if (i != 0)
+		return i;
+
+	i = pci_save_aer_state(dev);
+	if (i != 0)
+		return i;
+
+	i = pci_save_ptm_state(dev);
+	if (i != 0)
+		return i;
+
+	i = pci_save_tph_state(dev);
+	if (i != 0)
+		return i;
+
+	return pci_save_pcie_state_commit(dev, saved_cfg);
 }
 EXPORT_SYMBOL(pci_save_state);
 
@@ -1974,6 +2357,9 @@ static void pci_restore_config_space(struct pci_dev *pdev)
  */
 void pci_restore_state(struct pci_dev *dev)
 {
+	if (!READ_ONCE(dev->saved_state_valid))
+		return;
+
 	pci_restore_pcie_state(dev);
 	pci_restore_pasid_state(dev);
 	pci_restore_pri_state(dev);
@@ -2002,8 +2388,19 @@ EXPORT_SYMBOL(pci_restore_state);
 
 struct pci_saved_state {
 	u32 config_space[16];
+	bool lnkctl_saved;
+	bool devctl2_saved;
+	bool ltr_saved;
+	bool l1ss_timing_saved;
+	bool dpc_saved;
 	struct pci_cap_saved_data cap[];
 };
+
+static inline size_t pci_cap_saved_record_len(unsigned int size)
+{
+	return sizeof(struct pci_cap_saved_data) +
+	       ALIGN(size, __alignof__(u32));
+}
 
 /**
  * pci_store_saved_state - Allocate and return an opaque struct containing
@@ -2017,6 +2414,7 @@ struct pci_saved_state *pci_store_saved_state(struct pci_dev *dev)
 	struct pci_saved_state *state;
 	struct pci_cap_saved_state *tmp;
 	struct pci_cap_saved_data *cap;
+	unsigned long flags;
 	size_t size;
 
 	if (!dev->state_saved)
@@ -2025,21 +2423,33 @@ struct pci_saved_state *pci_store_saved_state(struct pci_dev *dev)
 	size = sizeof(*state) + sizeof(struct pci_cap_saved_data);
 
 	hlist_for_each_entry(tmp, &dev->saved_cap_space, next)
-		size += sizeof(struct pci_cap_saved_data) + tmp->cap.size;
+		size += pci_cap_saved_record_len(tmp->cap.size);
 
 	state = kzalloc(size, GFP_KERNEL);
 	if (!state)
 		return NULL;
 
+	flags = pcie_aspm_l1ss_hw_lock_irqsave();
 	memcpy(state->config_space, dev->saved_config_space,
 	       sizeof(state->config_space));
+	state->lnkctl_saved = READ_ONCE(dev->lnkctl_saved);
+	state->devctl2_saved = READ_ONCE(dev->devctl2_saved);
+	state->ltr_saved = READ_ONCE(dev->ltr_saved);
+	state->l1ss_timing_saved = READ_ONCE(dev->l1ss_timing_saved);
+#ifdef CONFIG_PCIE_DPC
+	state->dpc_saved = READ_ONCE(dev->dpc_saved);
+#endif
 
 	cap = state->cap;
 	hlist_for_each_entry(tmp, &dev->saved_cap_space, next) {
-		size_t len = sizeof(struct pci_cap_saved_data) + tmp->cap.size;
-		memcpy(cap, &tmp->cap, len);
-		cap = (struct pci_cap_saved_data *)((u8 *)cap + len);
+		size_t copy_len = sizeof(struct pci_cap_saved_data) +
+				  tmp->cap.size;
+		size_t stride = pci_cap_saved_record_len(tmp->cap.size);
+
+		memcpy(cap, &tmp->cap, copy_len);
+		cap = (struct pci_cap_saved_data *)((u8 *)cap + stride);
 	}
+	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
 	/* Empty cap_save terminates list */
 
 	return state;
@@ -2055,11 +2465,66 @@ int pci_load_saved_state(struct pci_dev *dev,
 			 struct pci_saved_state *state)
 {
 	struct pci_cap_saved_data *cap;
+	unsigned long flags;
+	bool has_pcie_cap = false;
+	bool has_ltr_cap = false;
+	bool has_l1ss_cap = false;
+#ifdef CONFIG_PCIE_DPC
+	bool has_dpc_cap = false;
+#endif
 
-	dev->state_saved = false;
-
-	if (!state)
+	if (!state) {
+		flags = pcie_aspm_l1ss_hw_lock_irqsave();
+		dev->state_saved = false;
+		WRITE_ONCE(dev->saved_state_valid, 0);
+		WRITE_ONCE(dev->lnkctl_saved, 0);
+		WRITE_ONCE(dev->devctl2_saved, 0);
+		WRITE_ONCE(dev->devctl2_restored, 0);
+		WRITE_ONCE(dev->ltr_saved, 0);
+		WRITE_ONCE(dev->ltr_restored, 0);
+		WRITE_ONCE(dev->ltr_lat_restore_pending, 0);
+		WRITE_ONCE(dev->ltr_devctl2_restore_pending, 0);
+		WRITE_ONCE(dev->ltr_restore_failed, 0);
+		WRITE_ONCE(dev->l1ss_timing_saved, 0);
+#ifdef CONFIG_PCIE_DPC
+		WRITE_ONCE(dev->dpc_saved, 0);
+#endif
+		pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
 		return 0;
+	}
+
+	/*
+	 * Validate every capability record before mutating dev's saved state
+	 * or validity flags so an incompatible snapshot leaves the previous
+	 * saved state and metadata intact.
+	 */
+	cap = state->cap;
+	while (cap->size) {
+		struct pci_cap_saved_state *tmp;
+
+		tmp = _pci_find_saved_cap(dev, cap->cap_nr, cap->cap_extended);
+		if (!tmp || tmp->cap.size != cap->size)
+			return -EINVAL;
+
+		cap = (struct pci_cap_saved_data *)((u8 *)cap +
+		       pci_cap_saved_record_len(cap->size));
+	}
+
+	flags = pcie_aspm_l1ss_hw_lock_irqsave();
+	dev->state_saved = false;
+	WRITE_ONCE(dev->saved_state_valid, 0);
+	WRITE_ONCE(dev->lnkctl_saved, 0);
+	WRITE_ONCE(dev->devctl2_saved, 0);
+	WRITE_ONCE(dev->devctl2_restored, 0);
+	WRITE_ONCE(dev->ltr_saved, 0);
+	WRITE_ONCE(dev->ltr_restored, 0);
+	WRITE_ONCE(dev->ltr_lat_restore_pending, 0);
+	WRITE_ONCE(dev->ltr_devctl2_restore_pending, 0);
+	WRITE_ONCE(dev->ltr_restore_failed, 0);
+	WRITE_ONCE(dev->l1ss_timing_saved, 0);
+#ifdef CONFIG_PCIE_DPC
+	WRITE_ONCE(dev->dpc_saved, 0);
+#endif
 
 	memcpy(dev->saved_config_space, state->config_space,
 	       sizeof(state->config_space));
@@ -2069,15 +2534,37 @@ int pci_load_saved_state(struct pci_dev *dev,
 		struct pci_cap_saved_state *tmp;
 
 		tmp = _pci_find_saved_cap(dev, cap->cap_nr, cap->cap_extended);
-		if (!tmp || tmp->cap.size != cap->size)
-			return -EINVAL;
-
 		memcpy(tmp->cap.data, cap->data, tmp->cap.size);
+		if (!cap->cap_extended && cap->cap_nr == PCI_CAP_ID_EXP)
+			has_pcie_cap = true;
+		else if (cap->cap_extended && cap->cap_nr == PCI_EXT_CAP_ID_LTR)
+			has_ltr_cap = true;
+		else if (cap->cap_extended && cap->cap_nr == PCI_EXT_CAP_ID_L1SS)
+			has_l1ss_cap = true;
+#ifdef CONFIG_PCIE_DPC
+		else if (cap->cap_extended && cap->cap_nr == PCI_EXT_CAP_ID_DPC)
+			has_dpc_cap = true;
+#endif
 		cap = (struct pci_cap_saved_data *)((u8 *)cap +
-		       sizeof(struct pci_cap_saved_data) + cap->size);
+		       pci_cap_saved_record_len(cap->size));
 	}
 
+	WRITE_ONCE(dev->lnkctl_saved,
+		   (has_pcie_cap && state->lnkctl_saved) ? 1 : 0);
+	WRITE_ONCE(dev->devctl2_saved,
+		   (has_pcie_cap && state->devctl2_saved) ? 1 : 0);
+	WRITE_ONCE(dev->ltr_saved,
+		   (has_ltr_cap && state->ltr_saved) ? 1 : 0);
+	WRITE_ONCE(dev->l1ss_timing_saved,
+		   (has_l1ss_cap && state->l1ss_timing_saved) ? 1 : 0);
+#ifdef CONFIG_PCIE_DPC
+	WRITE_ONCE(dev->dpc_saved,
+		   (has_dpc_cap && state->dpc_saved &&
+		    READ_ONCE(dev->dpc_save_required)) ? 1 : 0);
+#endif
+	WRITE_ONCE(dev->saved_state_valid, 1);
 	dev->state_saved = true;
+	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(pci_load_saved_state);
@@ -2133,7 +2620,8 @@ static int do_pci_enable_device(struct pci_dev *dev, int bars)
 	u8 pin;
 
 	err = pci_set_power_state(dev, PCI_D0);
-	if (err < 0 && err != -EIO)
+	if (err < 0 && (dev->pm_cap || err != -EIO ||
+			READ_ONCE(dev->current_state) != PCI_D0))
 		return err;
 
 	bridge = pci_upstream_bridge(dev);
@@ -2184,26 +2672,31 @@ int pci_reenable_device(struct pci_dev *dev)
 }
 EXPORT_SYMBOL(pci_reenable_device);
 
-static void pci_enable_bridge(struct pci_dev *dev)
+static int pci_enable_bridge(struct pci_dev *dev)
 {
 	struct pci_dev *bridge;
 	int retval;
 
 	bridge = pci_upstream_bridge(dev);
-	if (bridge)
-		pci_enable_bridge(bridge);
+	if (bridge) {
+		retval = pci_enable_bridge(bridge);
+		if (retval)
+			return retval;
+	}
 
 	if (pci_is_enabled(dev)) {
 		if (!dev->is_busmaster)
 			pci_set_master(dev);
-		return;
+		return 0;
 	}
 
 	retval = pci_enable_device(dev);
-	if (retval)
-		pci_err(dev, "Error enabling bridge (%d), continuing\n",
-			retval);
+	if (retval) {
+		pci_err(dev, "Error enabling bridge (%d)\n", retval);
+		return retval;
+	}
 	pci_set_master(dev);
+	return 0;
 }
 
 static int pci_enable_device_flags(struct pci_dev *dev, unsigned long flags)
@@ -2224,8 +2717,13 @@ static int pci_enable_device_flags(struct pci_dev *dev, unsigned long flags)
 		return 0;		/* already enabled */
 
 	bridge = pci_upstream_bridge(dev);
-	if (bridge)
-		pci_enable_bridge(bridge);
+	if (bridge) {
+		err = pci_enable_bridge(bridge);
+		if (err < 0) {
+			atomic_dec(&dev->enable_cnt);
+			return err;
+		}
+	}
 
 	/* only skip sriov related */
 	for (i = 0; i <= PCI_ROM_RESOURCE; i++)
@@ -3297,10 +3795,28 @@ void pci_d3cold_disable(struct pci_dev *dev)
 }
 EXPORT_SYMBOL_GPL(pci_d3cold_disable);
 
-void pci_pm_power_up_and_verify_state(struct pci_dev *pci_dev)
+int pci_pm_power_up_and_verify_state(struct pci_dev *pci_dev)
 {
-	pci_power_up(pci_dev);
+	int ret;
+
+	if (pci_channel_offline(pci_dev))
+		return -EIO;
+
+	ret = pci_power_up(pci_dev);
+	if (ret < 0) {
+		if (!pci_dev->pm_cap) {
+			pci_update_current_state(pci_dev, PCI_D0);
+			if (READ_ONCE(pci_dev->current_state) == PCI_D0)
+				return 0;
+		}
+		return ret;
+	}
+
 	pci_update_current_state(pci_dev, PCI_D0);
+	if (READ_ONCE(pci_dev->current_state) != PCI_D0)
+		return -EIO;
+
+	return ret;
 }
 
 /**
@@ -3602,6 +4118,7 @@ static int _pci_add_cap_save_buffer(struct pci_dev *dev, u16 cap,
 				    bool extended, unsigned int size)
 {
 	int pos;
+	unsigned int stride = ALIGN(size, __alignof__(u32));
 	struct pci_cap_saved_state *save_state;
 
 	if (extended)
@@ -3612,10 +4129,11 @@ static int _pci_add_cap_save_buffer(struct pci_dev *dev, u16 cap,
 	if (!pos)
 		return 0;
 
-	save_state = kzalloc(sizeof(*save_state) + size, GFP_KERNEL);
+	save_state = kzalloc(sizeof(*save_state) + stride + size, GFP_KERNEL);
 	if (!save_state)
 		return -ENOMEM;
 
+	save_state->staged = (u8 *)save_state->cap.data + stride;
 	save_state->cap.cap_nr = cap;
 	save_state->cap.cap_extended = extended;
 	save_state->cap.size = size;
@@ -4660,21 +5178,28 @@ done:
 static int pci_pm_reset(struct pci_dev *dev, bool probe)
 {
 	unsigned long flags;
-	u16 csr;
+	u16 csr = 0, cur_csr = 0;
 	int ret;
 
 	if (!dev->pm_cap || dev->dev_flags & PCI_DEV_FLAGS_NO_PM_RESET)
 		return -ENOTTY;
 
-	pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &csr);
+	ret = pcibios_err_to_errno(
+		pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &csr));
+	if (ret || PCI_POSSIBLE_ERROR(csr))
+		return probe ? -ENOTTY : (ret ?: -EIO);
+
 	if (csr & PCI_PM_CTRL_NO_SOFT_RESET)
 		return -ENOTTY;
 
 	if (probe)
 		return 0;
 
-	if (dev->current_state != PCI_D0)
+	if (dev->current_state != PCI_D0 ||
+	    (csr & PCI_PM_CTRL_STATE_MASK) != PCI_D0) {
+		WRITE_ONCE(dev->current_state, csr & PCI_PM_CTRL_STATE_MASK);
 		return -EINVAL;
+	}
 
 	ret = pci_dev_reset_iommu_prepare(dev);
 	if (ret) {
@@ -4690,16 +5215,108 @@ static int pci_pm_reset(struct pci_dev *dev, bool probe)
 	WRITE_ONCE(dev->current_state, PCI_D3hot);
 	csr &= ~PCI_PM_CTRL_STATE_MASK;
 	csr |= PCI_D3hot;
-	pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, csr);
+	ret = pcibios_err_to_errno(
+		pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, csr));
 	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+	if (ret) {
+		pci_update_current_state(dev, PCI_UNKNOWN);
+		pci_dev_reset_iommu_done(dev);
+		return ret;
+	}
 	pci_dev_d3_sleep(dev);
+
+	/*
+	 * Verify the device actually entered D3hot before issuing the D0 write;
+	 * a silently refused PMCSR write leaves the device in D0 without
+	 * performing a D3hot->D0 soft reset.
+	 */
+	ret = pcibios_err_to_errno(
+		pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &cur_csr));
+	if (ret || PCI_POSSIBLE_ERROR(cur_csr)) {
+		flags = pcie_aspm_l1ss_hw_lock_irqsave();
+		WRITE_ONCE(dev->current_state, PCI_D3cold);
+		pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+		pci_err(dev,
+			"PM reset lost device after D3hot write (%d, PMCSR=%#06x)\n",
+			ret, cur_csr);
+		pci_dev_reset_iommu_done(dev);
+		return ret ?: -EIO;
+	}
+	if ((cur_csr & PCI_PM_CTRL_STATE_MASK) != PCI_D3hot) {
+		pci_power_t obs = cur_csr & PCI_PM_CTRL_STATE_MASK;
+
+		flags = pcie_aspm_l1ss_hw_lock_irqsave();
+		WRITE_ONCE(dev->current_state, obs);
+		pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+		pci_err(dev, "PM reset failed to enter D3hot (PMCSR=%#06x)\n",
+			cur_csr);
+		if (obs != PCI_D0) {
+			u16 rec_csr = cur_csr & ~PCI_PM_CTRL_STATE_MASK;
+			int wret;
+
+			wret = pcibios_err_to_errno(
+				pci_write_config_word(dev,
+						      dev->pm_cap + PCI_PM_CTRL,
+						      rec_csr));
+			if (!wret) {
+				if (obs == PCI_D2)
+					udelay(PCI_PM_D2_DELAY);
+				wret = pcibios_err_to_errno(
+					pci_read_config_word(dev,
+							     dev->pm_cap +
+							     PCI_PM_CTRL,
+							     &rec_csr));
+				flags = pcie_aspm_l1ss_hw_lock_irqsave();
+				if (wret || PCI_POSSIBLE_ERROR(rec_csr))
+					WRITE_ONCE(dev->current_state,
+						   PCI_D3cold);
+				else
+					WRITE_ONCE(dev->current_state,
+						   rec_csr &
+						   PCI_PM_CTRL_STATE_MASK);
+				pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+			}
+		}
+		pci_dev_reset_iommu_done(dev);
+		return -EIO;
+	}
 
 	csr &= ~PCI_PM_CTRL_STATE_MASK;
 	csr |= PCI_D0;
-	pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, csr);
+	ret = pcibios_err_to_errno(
+		pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, csr));
+	if (ret) {
+		pci_update_current_state(dev, PCI_D3hot);
+		pci_dev_reset_iommu_done(dev);
+		return ret;
+	}
 	pci_dev_d3_sleep(dev);
 
 	ret = pci_dev_wait(dev, "PM D3hot->D0", PCIE_RESET_READY_POLL_MS);
+	if (!ret) {
+		cur_csr = 0;
+
+		ret = pcibios_err_to_errno(
+			pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL,
+					     &cur_csr));
+		if (ret || PCI_POSSIBLE_ERROR(cur_csr)) {
+			flags = pcie_aspm_l1ss_hw_lock_irqsave();
+			WRITE_ONCE(dev->current_state, PCI_D3cold);
+			pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+			ret = ret ?: -EIO;
+		} else if ((cur_csr & PCI_PM_CTRL_STATE_MASK) != PCI_D0) {
+			flags = pcie_aspm_l1ss_hw_lock_irqsave();
+			WRITE_ONCE(dev->current_state,
+				   cur_csr & PCI_PM_CTRL_STATE_MASK);
+			pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+			pci_err(dev,
+				"PM reset failed to return to D0 (PMCSR=%#06x)\n",
+				cur_csr);
+			ret = -EIO;
+		}
+	} else {
+		pci_update_current_state(dev, PCI_D3cold);
+	}
 	pci_dev_reset_iommu_done(dev);
 	if (!ret) {
 		flags = pcie_aspm_l1ss_hw_lock_irqsave();
@@ -4892,56 +5509,58 @@ static int pci_bus_max_d3cold_delay(const struct pci_bus *bus)
 	return max(min_delay, max_delay);
 }
 
-/**
- * pci_bridge_wait_for_secondary_bus - Wait for secondary bus to be accessible
- * @dev: PCI bridge
- * @reset_type: reset type in human-readable form
- *
- * Handle necessary delays before access to the devices on the secondary
- * side of the bridge are permitted after D3cold to D0 transition
- * or Conventional Reset.
- *
- * For PCIe this means the delays in PCIe 5.0 section 6.6.1. For
- * conventional PCI it means Tpvrh + Trhfa specified in PCI 3.0 section
- * 4.3.2.
- *
- * Return 0 on success or -ENOTTY if the first device on the secondary bus
- * failed to become accessible.
- */
-int pci_bridge_wait_for_secondary_bus(struct pci_dev *dev, char *reset_type)
-{
-	struct pci_dev *child __free(pci_dev_put) = NULL;
+struct pci_bridge_sec_wait_saved {
+	struct pci_dev *child;
 	int delay;
+	u8 valid;
+};
 
+static void pci_bridge_set_reset_sec_wait(struct pci_dev *bridge,
+					  struct pci_dev *child, int delay,
+					  struct pci_bridge_sec_wait_saved *prev)
+{
+	unsigned long flags;
+
+	if (!bridge)
+		return;
+
+	flags = pcie_aspm_l1ss_hw_lock_irqsave();
+	prev->child = bridge->reset_sec_child;
+	prev->delay = bridge->reset_sec_delay;
+	prev->valid = bridge->reset_sec_wait_valid;
+	bridge->reset_sec_child = child;
+	bridge->reset_sec_delay = delay;
+	bridge->reset_sec_wait_valid = 1;
+	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+}
+
+static void pci_bridge_clear_reset_sec_wait(struct pci_dev *bridge,
+					    const struct pci_bridge_sec_wait_saved *prev)
+{
+	unsigned long flags;
+
+	if (!bridge)
+		return;
+
+	flags = pcie_aspm_l1ss_hw_lock_irqsave();
+	bridge->reset_sec_child = prev->child;
+	bridge->reset_sec_delay = prev->delay;
+	bridge->reset_sec_wait_valid = prev->valid;
+	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+}
+
+static int __pci_bridge_wait_for_secondary_bus(struct pci_dev *dev,
+					       struct pci_dev *child,
+					       int delay, char *reset_type)
+{
 	if (pci_dev_is_disconnected(dev))
 		return 0;
 
 	if (!pci_is_bridge(dev))
 		return 0;
 
-	down_read(&pci_bus_sem);
-
-	/*
-	 * We only deal with devices that are present currently on the bus.
-	 * For any hot-added devices the access delay is handled in pciehp
-	 * board_added(). In case of ACPI hotplug the firmware is expected
-	 * to configure the devices before OS is notified.
-	 */
-	if (!dev->subordinate || list_empty(&dev->subordinate->devices)) {
-		up_read(&pci_bus_sem);
+	if (!child || !delay)
 		return 0;
-	}
-
-	/* Take d3cold_delay requirements into account */
-	delay = pci_bus_max_d3cold_delay(dev->subordinate);
-	if (!delay) {
-		up_read(&pci_bus_sem);
-		return 0;
-	}
-
-	child = pci_dev_get(list_first_entry(&dev->subordinate->devices,
-					     struct pci_dev, bus_list));
-	up_read(&pci_bus_sem);
 
 	/*
 	 * Conventional PCI and PCI-X we need to wait Tpvrh + Trhfa before
@@ -5008,6 +5627,80 @@ int pci_bridge_wait_for_secondary_bus(struct pci_dev *dev, char *reset_type)
 			    PCIE_RESET_READY_POLL_MS - delay);
 }
 
+/**
+ * pci_bridge_wait_for_secondary_bus - Wait for secondary bus to be accessible
+ * @dev: PCI bridge
+ * @reset_type: reset type in human-readable form
+ *
+ * Handle necessary delays before access to the devices on the secondary
+ * side of the bridge are permitted after D3cold to D0 transition
+ * or Conventional Reset.
+ *
+ * For PCIe this means the delays in PCIe 5.0 section 6.6.1. For
+ * conventional PCI it means Tpvrh + Trhfa specified in PCI 3.0 section
+ * 4.3.2.
+ *
+ * Return 0 on success or -ENOTTY if the first device on the secondary bus
+ * failed to become accessible.
+ */
+int pci_bridge_wait_for_secondary_bus(struct pci_dev *dev, char *reset_type)
+{
+	struct pci_dev *child __free(pci_dev_put) = NULL;
+	unsigned long flags;
+	bool pre_pinned = false;
+	int delay = 0;
+
+	if (pci_dev_is_disconnected(dev))
+		return 0;
+
+	if (!pci_is_bridge(dev))
+		return 0;
+
+	/*
+	 * Locked reset callers pre-collect and pin the secondary bus target
+	 * before acquiring device locks so secondary-bus waits never invert
+	 * device_lock -> pci_bus_sem.
+	 */
+	flags = pcie_aspm_l1ss_hw_lock_irqsave();
+	if (dev->reset_sec_wait_valid) {
+		pre_pinned = true;
+		delay = dev->reset_sec_delay;
+		if (dev->reset_sec_child)
+			child = pci_dev_get(dev->reset_sec_child);
+	}
+	pcie_aspm_l1ss_hw_unlock_irqrestore(flags);
+
+	if (!pre_pinned) {
+		down_read(&pci_bus_sem);
+
+		/*
+		 * We only deal with devices that are present currently on the
+		 * bus. For any hot-added devices the access delay is handled
+		 * in pciehp board_added(). In case of ACPI hotplug the
+		 * firmware is expected to configure the devices before OS is
+		 * notified.
+		 */
+		if (!dev->subordinate || list_empty(&dev->subordinate->devices)) {
+			up_read(&pci_bus_sem);
+			return 0;
+		}
+
+		/* Take d3cold_delay requirements into account */
+		delay = pci_bus_max_d3cold_delay(dev->subordinate);
+		if (!delay) {
+			up_read(&pci_bus_sem);
+			return 0;
+		}
+
+		child = pci_dev_get(list_first_entry(&dev->subordinate->devices,
+						     struct pci_dev, bus_list));
+		up_read(&pci_bus_sem);
+	}
+
+	return __pci_bridge_wait_for_secondary_bus(dev, child, delay,
+						   reset_type);
+}
+
 void pci_reset_secondary_bus(struct pci_dev *dev)
 {
 	u16 ctrl;
@@ -5044,6 +5737,56 @@ void __weak pcibios_reset_secondary_bus(struct pci_dev *dev)
 	pci_reset_secondary_bus(dev);
 }
 
+static int pci_do_reset_secondary_bus(struct pci_dev *dev)
+{
+	struct pci_host_bridge *host = pci_find_host_bridge(dev->bus);
+	int ret;
+
+	if (pci_is_root_bus(dev->bus) && host->reset_root_port) {
+		ret = host->reset_root_port(host, dev);
+		if (ret) {
+			pci_err(dev, "Failed to reset Root Port: %d\n", ret);
+			return ret;
+		}
+		pci_restore_state(dev);
+		return 0;
+	}
+
+	pcibios_reset_secondary_bus(dev);
+	return 0;
+}
+
+static int pci_bridge_secondary_bus_reset_child(struct pci_dev *dev,
+						struct pci_dev *child,
+						int delay,
+						bool *accessible_out)
+{
+	int reset_rc, wait_rc = 0;
+
+	if (!dev->block_cfg_access)
+		pci_warn_once(dev, "unlocked secondary bus reset via: %pS\n",
+			      __builtin_return_address(0));
+	reset_rc = pci_do_reset_secondary_bus(dev);
+	if (reset_rc) {
+		if (accessible_out)
+			*accessible_out =
+				!pci_dev_is_disconnected(dev) &&
+				pci_dev_config_accessible(dev, "bus reset") &&
+				(!child ||
+				 pci_dev_config_accessible(child, "bus reset"));
+		return reset_rc;
+	}
+
+	wait_rc = __pci_bridge_wait_for_secondary_bus(dev, child, delay,
+						      "bus reset");
+	if (accessible_out)
+		*accessible_out = !wait_rc && !pci_dev_is_disconnected(dev) &&
+				  (!child ||
+				   pci_dev_config_accessible(child,
+							     "bus reset"));
+	return wait_rc;
+}
+
 /**
  * pci_bridge_secondary_bus_reset - Reset the secondary bus on a PCI bridge.
  * @dev: Bridge device
@@ -5053,31 +5796,68 @@ void __weak pcibios_reset_secondary_bus(struct pci_dev *dev)
  */
 int pci_bridge_secondary_bus_reset(struct pci_dev *dev)
 {
+	int reset_rc;
+
 	if (!dev->block_cfg_access)
 		pci_warn_once(dev, "unlocked secondary bus reset via: %pS\n",
 			      __builtin_return_address(0));
-	pcibios_reset_secondary_bus(dev);
+	reset_rc = pci_do_reset_secondary_bus(dev);
+	if (reset_rc)
+		return reset_rc;
 
 	return pci_bridge_wait_for_secondary_bus(dev, "bus reset");
 }
 EXPORT_SYMBOL_GPL(pci_bridge_secondary_bus_reset);
 
+/*
+ * Reset snapshots cover a bus and all of its descendants. Invalidate only
+ * snapshots containing the changed bus; unrelated hotplug must not abort
+ * AER recovery. Writers hold pci_bus_sem exclusively. Resetters sample
+ * under that semaphore and recheck after locking devices without retaking
+ * pci_bus_sem in reverse lock order.
+ */
+void pci_bus_topology_changed(struct pci_bus *bus)
+{
+	lockdep_assert_held_write(&pci_bus_sem);
+
+	for (; bus; bus = bus->parent)
+		WRITE_ONCE(bus->topology_gen, bus->topology_gen + 1);
+}
+
 static int pci_parent_bus_reset(struct pci_dev *dev, bool probe)
 {
 	struct pci_dev *pdev;
+	bool sole_device = true;
+	u32 topo_gen;
 
 	if (pci_is_root_bus(dev->bus) || dev->subordinate ||
 	    !dev->bus->self || dev->dev_flags & PCI_DEV_FLAGS_NO_BUS_RESET)
 		return -ENOTTY;
 
-	list_for_each_entry(pdev, &dev->bus->devices, bus_list)
-		if (pdev != dev)
-			return -ENOTTY;
+	if (probe)
+		down_read(&pci_bus_sem);
+	else if (!down_read_trylock(&pci_bus_sem))
+		return -EAGAIN;
+	topo_gen = dev->bus->topology_gen;
+	list_for_each_entry(pdev, &dev->bus->devices, bus_list) {
+		if (pdev != dev) {
+			sole_device = false;
+			break;
+		}
+	}
+	up_read(&pci_bus_sem);
+
+	if (!sole_device)
+		return -ENOTTY;
 
 	if (probe)
 		return 0;
 
-	return pci_bridge_secondary_bus_reset(dev->bus->self);
+	if (READ_ONCE(dev->bus->topology_gen) != topo_gen)
+		return -EAGAIN;
+
+	return pci_bridge_secondary_bus_reset_child(dev->bus->self, dev,
+						    dev->d3cold_delay, NULL);
 }
 
 static int pci_reset_hotplug_slot(struct hotplug_slot *hotplug, bool probe)
@@ -5097,12 +5877,23 @@ static int pci_reset_hotplug_slot(struct hotplug_slot *hotplug, bool probe)
 
 static int pci_dev_reset_slot_function(struct pci_dev *dev, bool probe)
 {
+	struct pci_bridge_sec_wait_saved prev = { };
+	struct pci_dev *bridge = (!probe && dev->bus) ? dev->bus->self : NULL;
+	int rc;
+
 	if (dev->subordinate || !dev->slot ||
 	    dev->dev_flags & PCI_DEV_FLAGS_NO_BUS_RESET ||
 	    (dev->multifunction && !dev->slot->per_func_slot))
 		return -ENOTTY;
 
-	return pci_reset_hotplug_slot(dev->slot->hotplug, probe);
+	if (bridge)
+		pci_bridge_set_reset_sec_wait(bridge, dev, dev->d3cold_delay,
+					      &prev);
+	rc = pci_reset_hotplug_slot(dev->slot->hotplug, probe);
+	if (bridge)
+		pci_bridge_clear_reset_sec_wait(bridge, &prev);
+
+	return rc;
 }
 
 static u16 cxl_port_dvsec(struct pci_dev *dev)
@@ -5236,10 +6027,132 @@ void pci_dev_unlock(struct pci_dev *dev)
 }
 EXPORT_SYMBOL_GPL(pci_dev_unlock);
 
-static void pci_dev_save_and_disable(struct pci_dev *dev)
+static void pci_dev_reset_done_notify(struct pci_dev *dev, bool aborted)
 {
 	const struct pci_error_handlers *err_handler =
 			dev->driver ? dev->driver->err_handler : NULL;
+
+	/*
+	 * dev->driver->err_handler->reset_done() is protected against
+	 * races with ->remove() by the device lock, which must be held by
+	 * the caller.
+	 */
+	if (err_handler && err_handler->reset_done)
+		err_handler->reset_done(dev);
+	else if (dev->driver)
+		pci_warn(dev, aborted ? "reset aborted" : "reset done");
+}
+
+struct pci_reset_dev_entry {
+	struct list_head node;
+	struct pci_dev *dev;
+	struct pci_dev *sec_first_child;
+	int sec_delay;
+	bool prepared;
+	bool saved;
+	bool disable_attempted;
+	bool rollback_failed;
+};
+
+static void pci_reset_devs_free(struct list_head *devs)
+{
+	struct pci_reset_dev_entry *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, devs, node) {
+		list_del(&entry->node);
+		pci_dev_put(entry->sec_first_child);
+		pci_dev_put(entry->dev);
+		kfree(entry);
+	}
+}
+
+static int pci_bus_collect_reset_devs_locked(struct pci_bus *bus,
+					     struct pci_slot *slot,
+					     struct list_head *devs,
+					     struct pci_dev **top_child,
+					     int *top_delay)
+{
+	struct pci_dev *dev;
+
+	lockdep_assert_held(&pci_bus_sem);
+
+	if (top_child && top_delay) {
+		if (bus && !list_empty(&bus->devices)) {
+			*top_delay = pci_bus_max_d3cold_delay(bus);
+			*top_child = pci_dev_get(
+				list_first_entry(&bus->devices,
+						 struct pci_dev, bus_list));
+		} else {
+			*top_delay = 0;
+			*top_child = NULL;
+		}
+	}
+
+	if (!bus)
+		return 0;
+
+	list_for_each_entry(dev, &bus->devices, bus_list) {
+		struct pci_reset_dev_entry *entry;
+		int rc;
+
+		if (slot && (!dev->slot || dev->slot != slot))
+			continue;
+
+		entry = kzalloc_obj(*entry, GFP_KERNEL);
+		if (!entry)
+			return -ENOMEM;
+
+		entry->dev = pci_dev_get(dev);
+		if (dev->subordinate && !list_empty(&dev->subordinate->devices)) {
+			entry->sec_delay =
+				pci_bus_max_d3cold_delay(dev->subordinate);
+			entry->sec_first_child = pci_dev_get(
+				list_first_entry(&dev->subordinate->devices,
+						 struct pci_dev, bus_list));
+		}
+		list_add_tail(&entry->node, devs);
+
+		if (dev->subordinate) {
+			rc = pci_bus_collect_reset_devs_locked(dev->subordinate,
+							       NULL, devs,
+							       NULL, NULL);
+			if (rc)
+				return rc;
+		}
+	}
+	return 0;
+}
+
+/*
+ * A bridge can be pinned even after its subordinate bus is removed.
+ * Look up the registered child under pci_bus_sem and hold a reference
+ * through validation, including when the bus has no devices to pin it.
+ */
+static int pci_collect_reset_subordinates(struct pci_dev *dev,
+					  struct pci_bus **snapshot,
+					  u32 *topo_gen, struct list_head *devs,
+					  struct pci_dev **child, int *delay)
+{
+	struct pci_bus *bus;
+
+	lockdep_assert_held(&pci_bus_sem);
+
+	list_for_each_entry(bus, &dev->bus->children, node) {
+		if (bus != READ_ONCE(dev->subordinate) || bus->self != dev)
+			continue;
+		*snapshot = pci_bus_get(bus);
+		*topo_gen = bus->topology_gen;
+		return pci_bus_collect_reset_devs_locked(bus, NULL, devs,
+							 child, delay);
+	}
+	return -EAGAIN;
+}
+
+static int pci_dev_prepare_and_save(struct pci_dev *dev, bool *prepared)
+{
+	const struct pci_error_handlers *err_handler =
+			dev->driver ? dev->driver->err_handler : NULL;
+	int err;
 
 	/*
 	 * dev->driver->err_handler->reset_prepare() is protected against
@@ -5251,44 +6164,244 @@ static void pci_dev_save_and_disable(struct pci_dev *dev)
 		err_handler->reset_prepare(dev);
 	else if (dev->driver)
 		pci_warn(dev, "resetting");
+	*prepared = true;
 
 	/*
-	 * Wake-up device prior to save.  PM registers default to D0 after
-	 * reset and a simple register restore doesn't reliably return
-	 * to a non-D0 state anyway.
+	 * For PM-capable devices, verify live PMCSR even on the cached-D0 fast
+	 * path so a stale cached PCI_D0 cannot bypass D0 entry or mask a
+	 * device remaining in D3hot / inaccessible.
 	 */
-	pci_set_power_state(dev, PCI_D0);
+	if (dev->pm_cap && READ_ONCE(dev->current_state) == PCI_D0) {
+		u16 pmcsr = 0;
+
+		err = pcibios_err_to_errno(
+			pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL,
+					     &pmcsr));
+		if (err || PCI_POSSIBLE_ERROR(pmcsr)) {
+			WRITE_ONCE(dev->current_state, PCI_D3cold);
+			pci_err(dev,
+				"failed to verify live D0 PMCSR before reset (%d, %#06x)\n",
+				err, pmcsr);
+			return err ?: -EIO;
+		}
+		if ((pmcsr & PCI_PM_CTRL_STATE_MASK) != PCI_D0)
+			WRITE_ONCE(dev->current_state,
+				   pmcsr & PCI_PM_CTRL_STATE_MASK);
+	}
+
+	/*
+	 * Wake-up device prior to save without acquiring pci_bus_sem under
+	 * device_lock. PM registers default to D0 after reset and a simple
+	 * register restore doesn't reliably return to a non-D0 state anyway.
+	 */
+	if (READ_ONCE(dev->current_state) != PCI_D0) {
+		err = pci_pm_power_up_and_verify_state(dev);
+		if (err < 0) {
+			pci_err(dev, "failed to enter D0 before reset (%d)\n",
+				err);
+			return err;
+		}
+		if (err > 0) {
+			err = pci_restore_bars_checked(dev);
+			if (err) {
+				pci_err(dev,
+					"failed to restore BARs before reset (%d)\n",
+					err);
+				return err;
+			}
+		}
+		pci_pm_notify_resume(dev);
+	}
 
 	if (!pci_dev_config_accessible(dev, "save state"))
-		return;
+		return -EIO;
 
-	pci_save_state(dev);
-	/*
-	 * Disable the device by clearing the Command register, except for
-	 * INTx-disable which is set.  This not only disables MMIO and I/O port
-	 * BARs, but also prevents the device from being Bus Master, preventing
-	 * DMA from the device including MSI/MSI-X interrupts.  For PCI 2.3
-	 * compliant devices, INTx-disable prevents legacy interrupts.
-	 */
-	pci_write_config_word(dev, PCI_COMMAND, PCI_COMMAND_INTX_DISABLE);
+	err = pci_save_state(dev);
+	if (err) {
+		pci_err(dev, "failed to save PCI state before reset (%d)\n",
+			err);
+		return err;
+	}
+	return 0;
 }
 
-static void pci_dev_restore(struct pci_dev *dev)
+static int pci_dev_disable_for_reset(struct pci_dev *dev)
 {
-	const struct pci_error_handlers *err_handler =
-			dev->driver ? dev->driver->err_handler : NULL;
+	u16 cmd = 0;
+	int err;
+
+	/*
+	 * Disable the device by clearing the Command register, except for
+	 * INTx-disable which is set. Verify the resulting command bits with a
+	 * checked readback so DMA/MMIO/IO cannot remain active across reset.
+	 */
+	err = pcibios_err_to_errno(
+		pci_write_config_word(dev, PCI_COMMAND,
+				      PCI_COMMAND_INTX_DISABLE));
+	if (err) {
+		pci_err(dev, "failed to disable PCI_COMMAND before reset (%d)\n",
+			err);
+		return err;
+	}
+
+	err = pcibios_err_to_errno(pci_read_config_word(dev, PCI_COMMAND, &cmd));
+	if (!err && (PCI_POSSIBLE_ERROR(cmd) ||
+		     (cmd & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+			     PCI_COMMAND_MASTER))))
+		err = -EIO;
+	if (err)
+		pci_err(dev, "failed to verify PCI_COMMAND disable before reset (%d, %#06x)\n",
+			err, cmd);
+	return err;
+}
+
+static int pci_bridge_rollback_restore(struct pci_dev *dev)
+{
+	u16 saved_cmd = dev->saved_config_space[PCI_COMMAND / 4] & 0xffff;
+	u16 req_mask = saved_cmd & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+				    PCI_COMMAND_MASTER);
+	u16 cur_cmd = 0;
+	int err;
 
 	pci_restore_state(dev);
 
+	err = pcibios_err_to_errno(
+		pci_read_config_word(dev, PCI_COMMAND, &cur_cmd));
+	if (!err && (PCI_POSSIBLE_ERROR(cur_cmd) ||
+		     (cur_cmd & req_mask) != req_mask))
+		err = -EIO;
+	if (err)
+		pci_err(dev,
+			"failed to verify bridge PCI_COMMAND after reset restore (%d, expected mask %#06x, got %#06x)\n",
+			err, req_mask, cur_cmd);
+	return err;
+}
+
+static void pci_reset_devs_disconnect(struct list_head *devs)
+{
+	struct pci_reset_dev_entry *entry;
+
+	if (!devs)
+		return;
+
+	list_for_each_entry(entry, devs, node)
+		pci_dev_set_disconnected(entry->dev, NULL);
+}
+
+static int pci_dev_restore_devs(struct pci_dev *dev,
+				struct list_head *sub_devs,
+				struct pci_dev *sec_child, int sec_delay)
+{
+	u16 saved_cmd = dev->saved_config_space[PCI_COMMAND / 4] & 0xffff;
+	u16 req_mask = saved_cmd & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+				    PCI_COMMAND_MASTER);
+	u16 cur_cmd = 0;
+	int err = 0;
+
 	/*
-	 * dev->driver->err_handler->reset_done() is protected against
-	 * races with ->remove() by the device lock, which must be held by
-	 * the caller.
+	 * Establish live D0 and accessible config space before restoring state
+	 * so a failed reset leaving the device in D3hot or inaccessible never
+	 * executes config/MSI/MSI-X MMIO restoration.
 	 */
-	if (err_handler && err_handler->reset_done)
-		err_handler->reset_done(dev);
-	else if (dev->driver)
-		pci_warn(dev, "reset done");
+	if (dev->pm_cap) {
+		u16 pmcsr = 0;
+
+		err = pcibios_err_to_errno(
+			pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL,
+					     &pmcsr));
+		if (err || PCI_POSSIBLE_ERROR(pmcsr)) {
+			WRITE_ONCE(dev->current_state, PCI_D3cold);
+			err = err ?: -EIO;
+			goto fail_abort;
+		}
+		if ((pmcsr & PCI_PM_CTRL_STATE_MASK) != PCI_D0) {
+			WRITE_ONCE(dev->current_state,
+				   pmcsr & PCI_PM_CTRL_STATE_MASK);
+			err = pci_pm_power_up_and_verify_state(dev);
+			if (err < 0)
+				goto fail_abort;
+			err = 0;
+		} else {
+			WRITE_ONCE(dev->current_state, PCI_D0);
+		}
+	}
+
+	if (pci_channel_offline(dev) ||
+	    !pci_dev_config_accessible(dev, "post-reset restore")) {
+		err = -EIO;
+		goto fail_abort;
+	}
+
+	if (dev->subordinate || dev->hdr_type == PCI_HEADER_TYPE_BRIDGE) {
+		err = pci_bridge_rollback_restore(dev);
+		if (!err && dev->subordinate)
+			err = __pci_bridge_wait_for_secondary_bus(dev,
+								  sec_child,
+								  sec_delay,
+								  "function reset");
+		if (err)
+			goto fail_abort;
+		pci_dev_reset_done_notify(dev, false);
+		return 0;
+	}
+
+	pci_restore_state(dev);
+	if (READ_ONCE(dev->saved_state_valid)) {
+		err = pcibios_err_to_errno(
+			pci_read_config_word(dev, PCI_COMMAND, &cur_cmd));
+		if (!err && (PCI_POSSIBLE_ERROR(cur_cmd) ||
+			     (cur_cmd & req_mask) != req_mask))
+			err = -EIO;
+		if (err)
+			goto fail_abort;
+	}
+	pci_dev_reset_done_notify(dev, false);
+	return 0;
+
+fail_abort:
+	pci_err(dev,
+		"post-reset restore aborted (%d); disconnecting device\n", err);
+	dev->state_saved = false;
+	pci_dev_set_disconnected(dev, NULL);
+	pci_reset_devs_disconnect(sub_devs);
+	pci_dev_reset_done_notify(dev, true);
+	return err;
+}
+
+static int pci_dev_save_and_disable_devs(struct pci_dev *dev,
+					 struct list_head *sub_devs)
+{
+	bool prepared = false;
+	int err;
+
+	err = pci_dev_prepare_and_save(dev, &prepared);
+	if (err) {
+		if (prepared)
+			pci_dev_reset_done_notify(dev, true);
+		return err;
+	}
+
+	err = pci_dev_disable_for_reset(dev);
+	if (err) {
+		if (dev->subordinate ||
+		    dev->hdr_type == PCI_HEADER_TYPE_BRIDGE) {
+			int rerr = pci_bridge_rollback_restore(dev);
+
+			if (rerr) {
+				pci_err(dev,
+					"bridge reset rollback failed (%d) after original error (%d)\n",
+					rerr, err);
+				pci_dev_set_disconnected(dev, NULL);
+				pci_reset_devs_disconnect(sub_devs);
+			}
+		} else {
+			pci_restore_state(dev);
+		}
+		pci_dev_reset_done_notify(dev, true);
+		return err;
+	}
+
+	return 0;
 }
 
 /* dev->reset_methods[] is a 0-terminated list of indices into this array */
@@ -5411,11 +6524,34 @@ void pci_init_reset_methods(struct pci_dev *dev)
  */
 int pci_reset_function(struct pci_dev *dev)
 {
+	struct pci_bus *snapshot __free(pci_bus_put) = NULL;
 	struct pci_dev *bridge;
+	struct pci_dev *sec_child = NULL;
+	LIST_HEAD(sub_devs);
+	u32 topo_gen = 0;
+	int sec_delay = 0;
 	int rc;
 
 	if (!pci_reset_supported(dev))
 		return -ENOTTY;
+
+	/*
+	 * Pre-collect and pin any subordinate hierarchy before acquiring
+	 * device locks so failed bridge rollback never acquires pci_bus_sem
+	 * under device_lock.
+	 */
+	if (dev->subordinate) {
+		down_read(&pci_bus_sem);
+		rc = pci_collect_reset_subordinates(dev, &snapshot, &topo_gen,
+						    &sub_devs, &sec_child,
+						    &sec_delay);
+		up_read(&pci_bus_sem);
+		if (rc) {
+			pci_dev_put(sec_child);
+			pci_reset_devs_free(&sub_devs);
+			return rc;
+		}
+	}
 
 	/*
 	 * If there's no upstream bridge, no locking is needed since there is
@@ -5426,16 +6562,31 @@ int pci_reset_function(struct pci_dev *dev)
 		pci_dev_lock(bridge);
 
 	pci_dev_lock(dev);
-	pci_dev_save_and_disable(dev);
+	if (READ_ONCE(dev->subordinate) != snapshot ||
+	    (snapshot && READ_ONCE(snapshot->topology_gen) != topo_gen)) {
+		rc = -EAGAIN;
+		goto out_unlock;
+	}
+	pcie_aspm_reset_begin(dev);
+	rc = pci_dev_save_and_disable_devs(dev, &sub_devs);
+	if (!rc) {
+		int rrc;
 
-	rc = __pci_reset_function_locked(dev);
-
-	pci_dev_restore(dev);
+		rc = __pci_reset_function_locked(dev);
+		rrc = pci_dev_restore_devs(dev, &sub_devs, sec_child,
+					   sec_delay);
+		if (!rc && rrc)
+			rc = rrc;
+	}
+	pcie_aspm_reset_end(dev);
+out_unlock:
 	pci_dev_unlock(dev);
 
 	if (bridge)
 		pci_dev_unlock(bridge);
 
+	pci_dev_put(sec_child);
+	pci_reset_devs_free(&sub_devs);
 	return rc;
 }
 EXPORT_SYMBOL_GPL(pci_reset_function);
@@ -5461,6 +6612,11 @@ EXPORT_SYMBOL_GPL(pci_reset_function);
  */
 int pci_reset_function_locked(struct pci_dev *dev)
 {
+	struct pci_bus *snapshot __free(pci_bus_put) = NULL;
+	struct pci_dev *sec_child = NULL;
+	LIST_HEAD(sub_devs);
+	u32 topo_gen = 0;
+	int sec_delay = 0;
 	int rc;
 
 	device_lock_assert(&dev->dev);
@@ -5468,11 +6624,45 @@ int pci_reset_function_locked(struct pci_dev *dev)
 	if (!pci_reset_supported(dev))
 		return -ENOTTY;
 
-	pci_dev_save_and_disable(dev);
+	/*
+	 * Caller already holds device_lock(&dev->dev). Acquire pci_bus_sem
+	 * nonblockingly before modifying hardware to pre-pin subordinate
+	 * devices, avoiding any device_lock -> pci_bus_sem lock inversion.
+	 */
+	if (dev->subordinate) {
+		if (!down_read_trylock(&pci_bus_sem))
+			return -EAGAIN;
+		rc = pci_collect_reset_subordinates(dev, &snapshot, &topo_gen,
+						    &sub_devs, &sec_child,
+						    &sec_delay);
+		up_read(&pci_bus_sem);
+		if (rc) {
+			pci_dev_put(sec_child);
+			pci_reset_devs_free(&sub_devs);
+			return rc;
+		}
+		if (READ_ONCE(dev->subordinate) != snapshot ||
+		    READ_ONCE(snapshot->topology_gen) != topo_gen) {
+			pci_dev_put(sec_child);
+			pci_reset_devs_free(&sub_devs);
+			return -EAGAIN;
+		}
+	}
 
-	rc = __pci_reset_function_locked(dev);
+	pcie_aspm_reset_begin(dev);
+	rc = pci_dev_save_and_disable_devs(dev, &sub_devs);
+	if (!rc) {
+		int rrc;
 
-	pci_dev_restore(dev);
+		rc = __pci_reset_function_locked(dev);
+		rrc = pci_dev_restore_devs(dev, &sub_devs, sec_child,
+					   sec_delay);
+		if (!rc && rrc)
+			rc = rrc;
+	}
+	pcie_aspm_reset_end(dev);
+	pci_dev_put(sec_child);
+	pci_reset_devs_free(&sub_devs);
 
 	return rc;
 }
@@ -5486,18 +6676,57 @@ EXPORT_SYMBOL_GPL(pci_reset_function_locked);
  */
 int pci_try_reset_function(struct pci_dev *dev)
 {
+	struct pci_bus *snapshot __free(pci_bus_put) = NULL;
+	struct pci_dev *sec_child = NULL;
+	LIST_HEAD(sub_devs);
+	u32 topo_gen = 0;
+	int sec_delay = 0;
 	int rc;
 
 	if (!pci_reset_supported(dev))
 		return -ENOTTY;
 
-	if (!pci_dev_trylock(dev))
-		return -EAGAIN;
+	if (dev->subordinate) {
+		down_read(&pci_bus_sem);
+		rc = pci_collect_reset_subordinates(dev, &snapshot, &topo_gen,
+						    &sub_devs, &sec_child,
+						    &sec_delay);
+		up_read(&pci_bus_sem);
+		if (rc) {
+			pci_dev_put(sec_child);
+			pci_reset_devs_free(&sub_devs);
+			return rc;
+		}
+	}
 
-	pci_dev_save_and_disable(dev);
-	rc = __pci_reset_function_locked(dev);
-	pci_dev_restore(dev);
+	if (!pci_dev_trylock(dev)) {
+		pci_dev_put(sec_child);
+		pci_reset_devs_free(&sub_devs);
+		return -EAGAIN;
+	}
+
+	if (READ_ONCE(dev->subordinate) != snapshot ||
+	    (snapshot && READ_ONCE(snapshot->topology_gen) != topo_gen)) {
+		rc = -EAGAIN;
+		goto out_unlock;
+	}
+
+	pcie_aspm_reset_begin(dev);
+	rc = pci_dev_save_and_disable_devs(dev, &sub_devs);
+	if (!rc) {
+		int rrc;
+
+		rc = __pci_reset_function_locked(dev);
+		rrc = pci_dev_restore_devs(dev, &sub_devs, sec_child,
+					   sec_delay);
+		if (!rc && rrc)
+			rc = rrc;
+	}
+	pcie_aspm_reset_end(dev);
+out_unlock:
 	pci_dev_unlock(dev);
+	pci_dev_put(sec_child);
+	pci_reset_devs_free(&sub_devs);
 
 	return rc;
 }
@@ -5507,7 +6736,6 @@ EXPORT_SYMBOL_GPL(pci_try_reset_function);
 static bool pci_bus_resettable(struct pci_bus *bus)
 {
 	struct pci_dev *dev;
-
 
 	if (bus->self && (bus->self->dev_flags & PCI_DEV_FLAGS_NO_BUS_RESET))
 		return false;
@@ -5519,98 +6747,6 @@ static bool pci_bus_resettable(struct pci_bus *bus)
 	}
 
 	return true;
-}
-
-static void pci_bus_lock(struct pci_bus *bus);
-static void pci_bus_unlock(struct pci_bus *bus);
-static int pci_bus_trylock(struct pci_bus *bus);
-
-/* Lock devices from the top of the tree down */
-static void __pci_bus_lock(struct pci_bus *bus, struct pci_slot *slot)
-{
-	struct pci_dev *dev, *bridge = bus->self;
-
-	if (bridge)
-		pci_dev_lock(bridge);
-
-	list_for_each_entry(dev, &bus->devices, bus_list) {
-		if (slot && (!dev->slot || dev->slot != slot))
-			continue;
-		if (dev->subordinate)
-			pci_bus_lock(dev->subordinate);
-		else
-			pci_dev_lock(dev);
-	}
-}
-
-/* Unlock devices from the bottom of the tree up */
-static void __pci_bus_unlock(struct pci_bus *bus, struct pci_slot *slot)
-{
-	struct pci_dev *dev, *bridge = bus->self;
-
-	list_for_each_entry(dev, &bus->devices, bus_list) {
-		if (slot && (!dev->slot || dev->slot != slot))
-			continue;
-		if (dev->subordinate)
-			pci_bus_unlock(dev->subordinate);
-		else
-			pci_dev_unlock(dev);
-	}
-
-	if (bridge)
-		pci_dev_unlock(bridge);
-}
-
-/* Return 1 on successful lock, 0 on contention */
-static int __pci_bus_trylock(struct pci_bus *bus, struct pci_slot *slot)
-{
-	struct pci_dev *dev, *bridge = bus->self;
-
-	if (bridge && !pci_dev_trylock(bridge))
-		return 0;
-
-	list_for_each_entry(dev, &bus->devices, bus_list) {
-		if (slot && (!dev->slot || dev->slot != slot))
-			continue;
-		if (dev->subordinate) {
-			if (!pci_bus_trylock(dev->subordinate))
-				goto unlock;
-		} else if (!pci_dev_trylock(dev))
-			goto unlock;
-	}
-	return 1;
-
-unlock:
-	list_for_each_entry_continue_reverse(dev, &bus->devices, bus_list) {
-		if (slot && (!dev->slot || dev->slot != slot))
-			continue;
-		if (dev->subordinate)
-			pci_bus_unlock(dev->subordinate);
-		else
-			pci_dev_unlock(dev);
-	}
-
-	if (bridge)
-		pci_dev_unlock(bridge);
-	return 0;
-}
-
-/* Lock devices from the top of the tree down */
-static void pci_bus_lock(struct pci_bus *bus)
-{
-	__pci_bus_lock(bus, NULL);
-}
-
-/* Unlock devices from the bottom of the tree up */
-static void pci_bus_unlock(struct pci_bus *bus)
-{
-	__pci_bus_unlock(bus, NULL);
-}
-
-/* Return 1 on successful lock, 0 on contention */
-static int pci_bus_trylock(struct pci_bus *bus)
-{
-	return __pci_bus_trylock(bus, NULL);
 }
 
 /* Do any devices on or below this slot prevent a bus reset? */
@@ -5632,111 +6768,319 @@ static bool pci_slot_resettable(struct pci_slot *slot)
 	return true;
 }
 
-/* Lock devices from the top of the tree down */
-static void pci_slot_lock(struct pci_slot *slot)
+/* Lock pre-collected reset devices top-down */
+static void pci_reset_devs_lock(struct pci_dev *bridge, struct list_head *devs)
 {
-	__pci_bus_lock(slot->bus, slot);
+	struct pci_reset_dev_entry *entry;
+
+	if (bridge)
+		pci_dev_lock(bridge);
+
+	list_for_each_entry(entry, devs, node)
+		pci_dev_lock(entry->dev);
 }
 
-/* Unlock devices from the bottom of the tree up */
-static void pci_slot_unlock(struct pci_slot *slot)
+/* Unlock pre-collected reset devices bottom-up */
+static void pci_reset_devs_unlock(struct pci_dev *bridge,
+				  struct list_head *devs)
 {
-	__pci_bus_unlock(slot->bus, slot);
+	struct pci_reset_dev_entry *entry;
+
+	list_for_each_entry_reverse(entry, devs, node)
+		pci_dev_unlock(entry->dev);
+
+	if (bridge)
+		pci_dev_unlock(bridge);
 }
 
-/* Return 1 on successful lock, 0 on contention */
-static int pci_slot_trylock(struct pci_slot *slot)
+/* Return 1 on successful trylock of pre-collected devices, 0 on contention */
+static int pci_reset_devs_trylock(struct pci_dev *bridge,
+				  struct list_head *devs)
 {
-	return __pci_bus_trylock(slot->bus, slot);
+	struct pci_reset_dev_entry *entry;
+
+	if (bridge && !pci_dev_trylock(bridge))
+		return 0;
+
+	list_for_each_entry(entry, devs, node) {
+		if (!pci_dev_trylock(entry->dev))
+			goto unlock;
+	}
+	return 1;
+
+unlock:
+	list_for_each_entry_continue_reverse(entry, devs, node)
+		pci_dev_unlock(entry->dev);
+
+	if (bridge)
+		pci_dev_unlock(bridge);
+	return 0;
 }
 
-/*
- * Save and disable devices from the top of the tree down while holding
- * the @dev mutex lock for the entire tree.
- */
-static void pci_bus_save_and_disable_locked(struct pci_bus *bus)
+static void pci_reset_devs_aspm_begin(struct pci_dev *bridge,
+				      struct list_head *devs)
 {
-	struct pci_dev *dev;
+	struct pci_reset_dev_entry *entry;
 
-	list_for_each_entry(dev, &bus->devices, bus_list) {
-		pci_dev_save_and_disable(dev);
-		if (dev->subordinate)
-			pci_bus_save_and_disable_locked(dev->subordinate);
+	if (bridge)
+		pcie_aspm_reset_begin(bridge);
+
+	list_for_each_entry(entry, devs, node) {
+		if (entry->dev->subordinate)
+			pcie_aspm_reset_begin(entry->dev);
 	}
 }
 
-/*
- * Restore devices from top of the tree down while holding @dev mutex lock
- * for the entire tree.  Parent bridges need to be restored before we can
- * get to subordinate devices.
- */
-static void pci_bus_restore_locked(struct pci_bus *bus)
+static void pci_reset_devs_aspm_end(struct pci_dev *bridge,
+				    struct list_head *devs)
 {
-	struct pci_dev *dev;
+	struct pci_reset_dev_entry *entry;
 
-	list_for_each_entry(dev, &bus->devices, bus_list) {
-		pci_dev_restore(dev);
-		if (dev->subordinate) {
-			pci_bridge_wait_for_secondary_bus(dev, "bus reset");
-			pci_bus_restore_locked(dev->subordinate);
+	list_for_each_entry_reverse(entry, devs, node) {
+		if (entry->dev->subordinate)
+			pcie_aspm_reset_end(entry->dev);
+	}
+
+	if (bridge)
+		pcie_aspm_reset_end(bridge);
+}
+
+static bool pci_reset_has_failed_ancestor(struct pci_dev *dev,
+					  struct list_head *devs)
+{
+	struct pci_dev *bridge;
+
+	for (bridge = dev->bus ? dev->bus->self : NULL; bridge;
+	     bridge = bridge->bus ? bridge->bus->self : NULL) {
+		struct pci_reset_dev_entry *entry;
+
+		list_for_each_entry(entry, devs, node) {
+			if (entry->dev == bridge) {
+				if (entry->rollback_failed)
+					return true;
+				break;
+			}
 		}
 	}
+	return false;
 }
 
 /*
- * Save and disable devices from the top of the tree down while holding
- * the @dev mutex lock for the entire tree.
+ * Two-phase hierarchy save and disable:
+ * 1) Prepare and save top-down while all bridges remain enabled.
+ * 2) Disable bottom-up so descendants quiesce before their parent bridges.
+ * On any failure, roll back once top-down from the hierarchy root so every
+ * ancestor bridge is restored before any descendant restores MMIO/MSI-X or
+ * receives reset_done().
  */
-static void pci_slot_save_and_disable_locked(struct pci_slot *slot)
+static int pci_reset_devs_save_and_disable(struct list_head *devs)
 {
-	struct pci_dev *dev;
+	struct pci_reset_dev_entry *entry;
+	int rc = 0;
 
-	list_for_each_entry(dev, &slot->bus->devices, bus_list) {
-		if (!dev->slot || dev->slot != slot)
-			continue;
-		pci_dev_save_and_disable(dev);
-		if (dev->subordinate)
-			pci_bus_save_and_disable_locked(dev->subordinate);
+	list_for_each_entry(entry, devs, node) {
+		rc = pci_dev_prepare_and_save(entry->dev, &entry->prepared);
+		if (rc)
+			goto rollback;
+		entry->saved = true;
 	}
-}
 
-/*
- * Restore devices from top of the tree down while holding @dev mutex lock
- * for the entire tree.  Parent bridges need to be restored before we can
- * get to subordinate devices.
- */
-static void pci_slot_restore_locked(struct pci_slot *slot)
-{
-	struct pci_dev *dev;
+	list_for_each_entry_reverse(entry, devs, node) {
+		entry->disable_attempted = true;
+		rc = pci_dev_disable_for_reset(entry->dev);
+		if (rc)
+			goto rollback;
+	}
 
-	list_for_each_entry(dev, &slot->bus->devices, bus_list) {
-		if (!dev->slot || dev->slot != slot)
+	return 0;
+
+rollback:
+	/*
+	 * Restore bridges before descendants so child MSI-X MMIO is accessible.
+	 * Verify each restored bridge resumed IO/MEMORY/MASTER forwarding
+	 * before restoring any descendant MMIO/MSI-X state.
+	 */
+	list_for_each_entry(entry, devs, node) {
+		if (pci_reset_has_failed_ancestor(entry->dev, devs)) {
+			entry->rollback_failed = true;
+			if (entry->saved)
+				entry->dev->state_saved = false;
+			pci_dev_set_disconnected(entry->dev, NULL);
+			pci_err(entry->dev,
+				"skipping reset rollback: ancestor bridge failed to restore forwarding (original error %d)\n",
+				rc);
 			continue;
-		pci_dev_restore(dev);
-		if (dev->subordinate) {
-			pci_bridge_wait_for_secondary_bus(dev, "slot reset");
-			pci_bus_restore_locked(dev->subordinate);
+		}
+		if (entry->disable_attempted && entry->saved) {
+			if (entry->dev->subordinate ||
+			    entry->dev->hdr_type == PCI_HEADER_TYPE_BRIDGE) {
+				int rerr = pci_bridge_rollback_restore(entry->dev);
+
+				if (rerr) {
+					entry->rollback_failed = true;
+					pci_dev_set_disconnected(entry->dev, NULL);
+					pci_err(entry->dev,
+						"bridge reset rollback failed (%d) after original error (%d)\n",
+						rerr, rc);
+				}
+			} else {
+				pci_restore_state(entry->dev);
+			}
+		} else if (entry->saved) {
+			entry->dev->state_saved = false;
 		}
 	}
+	/* Notify reset_done() once per prepared device after rollback. */
+	list_for_each_entry(entry, devs, node) {
+		if (entry->prepared)
+			pci_dev_reset_done_notify(entry->dev, true);
+	}
+	return rc;
+}
+
+/*
+ * Restore pre-collected hierarchy top-down while device locks are held,
+ * without acquiring pci_bus_sem. When @top_accessible is false (the top bridge
+ * failed to establish secondary-bus readiness), disconnect every entry,
+ * discard in-progress saved-state ownership, skip all config/MSI-X
+ * restoration, and invoke reset_done() strictly once per prepared entry.
+ */
+static int pci_reset_devs_restore(struct list_head *devs, char *reset_type,
+				  bool top_accessible)
+{
+	struct pci_reset_dev_entry *entry;
+	int restore_rc = 0;
+
+	if (!top_accessible) {
+		list_for_each_entry(entry, devs, node) {
+			entry->rollback_failed = true;
+			if (entry->saved)
+				entry->dev->state_saved = false;
+			pci_dev_set_disconnected(entry->dev, NULL);
+			pci_err(entry->dev,
+				"skipping post-reset restore: secondary bus unavailable after %s\n",
+				reset_type);
+		}
+		list_for_each_entry(entry, devs, node) {
+			if (entry->prepared)
+				pci_dev_reset_done_notify(entry->dev, true);
+		}
+		return -ENOTTY;
+	}
+
+	list_for_each_entry(entry, devs, node) {
+		if (pci_reset_has_failed_ancestor(entry->dev, devs)) {
+			entry->rollback_failed = true;
+			if (entry->saved)
+				entry->dev->state_saved = false;
+			pci_dev_set_disconnected(entry->dev, NULL);
+			pci_err(entry->dev,
+				"skipping post-reset restore: ancestor bridge failed to restore forwarding\n");
+			continue;
+		}
+		if (entry->dev->subordinate ||
+		    entry->dev->hdr_type == PCI_HEADER_TYPE_BRIDGE) {
+			int berr = pci_bridge_rollback_restore(entry->dev);
+
+			if (!berr && entry->dev->subordinate)
+				berr = __pci_bridge_wait_for_secondary_bus(
+						entry->dev,
+						entry->sec_first_child,
+						entry->sec_delay,
+						reset_type);
+			if (berr) {
+				entry->rollback_failed = true;
+				pci_dev_set_disconnected(entry->dev, NULL);
+				pci_err(entry->dev,
+					"bridge post-reset restore failed (%d); disconnecting subordinate tree\n",
+					berr);
+				if (!restore_rc)
+					restore_rc = berr;
+			}
+		} else {
+			if (!pci_dev_config_accessible(entry->dev,
+						       "post-reset restore")) {
+				entry->rollback_failed = true;
+				if (entry->saved)
+					entry->dev->state_saved = false;
+				pci_dev_set_disconnected(entry->dev, NULL);
+				if (!restore_rc)
+					restore_rc = -EIO;
+			} else {
+				pci_restore_state(entry->dev);
+			}
+		}
+	}
+
+	list_for_each_entry(entry, devs, node) {
+		if (entry->prepared)
+			pci_dev_reset_done_notify(entry->dev,
+						  entry->rollback_failed);
+	}
+	return restore_rc;
 }
 
 static int pci_slot_reset(struct pci_slot *slot, bool probe)
 {
+	struct pci_bus *snapshot __free(pci_bus_put) = NULL;
+	struct pci_bridge_sec_wait_saved prev = { };
+	struct pci_dev *bridge = NULL, *top_child = NULL;
+	LIST_HEAD(devs);
+	u32 topo_gen;
+	int top_delay = 0;
 	int rc;
 
-	if (!slot || !pci_slot_resettable(slot))
+	if (!slot)
 		return -ENOTTY;
 
-	if (!probe)
-		pci_slot_lock(slot);
+	if (probe) {
+		down_read(&pci_bus_sem);
+		rc = pci_slot_resettable(slot) ? 0 : -ENOTTY;
+		up_read(&pci_bus_sem);
+		if (rc)
+			return rc;
+		might_sleep();
+		return pci_reset_hotplug_slot(slot->hotplug, PCI_RESET_PROBE);
+	}
+
+	down_read(&pci_bus_sem);
+	if (!pci_slot_resettable(slot)) {
+		up_read(&pci_bus_sem);
+		return -ENOTTY;
+	}
+	snapshot = pci_bus_get(slot->bus);
+	topo_gen = snapshot->topology_gen;
+	bridge = slot->bus->self ? pci_dev_get(slot->bus->self) : NULL;
+	rc = pci_bus_collect_reset_devs_locked(slot->bus, slot, &devs,
+					       &top_child, &top_delay);
+	up_read(&pci_bus_sem);
+	if (rc)
+		goto out_free;
+
+	pci_reset_devs_lock(bridge, &devs);
+	if (READ_ONCE(snapshot->topology_gen) != topo_gen) {
+		rc = -EAGAIN;
+		goto out_unlock;
+	}
+	pci_reset_devs_aspm_begin(bridge, &devs);
+	if (bridge)
+		pci_bridge_set_reset_sec_wait(bridge, top_child, top_delay,
+					      &prev);
 
 	might_sleep();
 
-	rc = pci_reset_hotplug_slot(slot->hotplug, probe);
+	rc = pci_reset_hotplug_slot(slot->hotplug, PCI_RESET_DO_RESET);
 
-	if (!probe)
-		pci_slot_unlock(slot);
+	if (bridge)
+		pci_bridge_clear_reset_sec_wait(bridge, &prev);
+	pci_reset_devs_aspm_end(bridge, &devs);
+out_unlock:
+	pci_reset_devs_unlock(bridge, &devs);
 
+out_free:
+	pci_dev_put(top_child);
+	pci_dev_put(bridge);
+	pci_reset_devs_free(&devs);
 	return rc;
 }
 
@@ -5769,42 +7113,137 @@ EXPORT_SYMBOL_GPL(pci_probe_reset_slot);
  */
 static int pci_try_reset_slot(struct pci_slot *slot)
 {
+	struct pci_bus *snapshot __free(pci_bus_put) = NULL;
+	struct pci_bridge_sec_wait_saved prev = { };
+	struct pci_dev *bridge = NULL, *top_child = NULL;
+	LIST_HEAD(devs);
+	u32 topo_gen;
+	int top_delay = 0;
 	int rc;
 
 	rc = pci_slot_reset(slot, PCI_RESET_PROBE);
 	if (rc)
 		return rc;
 
-	if (pci_slot_trylock(slot)) {
-		pci_slot_save_and_disable_locked(slot);
-		might_sleep();
-		rc = pci_reset_hotplug_slot(slot->hotplug, PCI_RESET_DO_RESET);
-		pci_slot_restore_locked(slot);
-		pci_slot_unlock(slot);
-	} else
-		rc = -EAGAIN;
+	down_read(&pci_bus_sem);
+	if (!pci_slot_resettable(slot)) {
+		up_read(&pci_bus_sem);
+		return -ENOTTY;
+	}
+	snapshot = pci_bus_get(slot->bus);
+	topo_gen = snapshot->topology_gen;
+	bridge = slot->bus->self ? pci_dev_get(slot->bus->self) : NULL;
+	rc = pci_bus_collect_reset_devs_locked(slot->bus, slot, &devs,
+					       &top_child, &top_delay);
+	up_read(&pci_bus_sem);
+	if (rc)
+		goto out_free;
 
+	if (pci_reset_devs_trylock(bridge, &devs)) {
+		if (READ_ONCE(snapshot->topology_gen) != topo_gen) {
+			rc = -EAGAIN;
+			pci_reset_devs_unlock(bridge, &devs);
+			goto out_free;
+		}
+		pci_reset_devs_aspm_begin(bridge, &devs);
+		rc = pci_reset_devs_save_and_disable(&devs);
+		if (!rc) {
+			bool top_accessible;
+			int restore_rc;
+
+			if (bridge)
+				pci_bridge_set_reset_sec_wait(bridge, top_child,
+							      top_delay, &prev);
+			might_sleep();
+			rc = pci_reset_hotplug_slot(slot->hotplug,
+						    PCI_RESET_DO_RESET);
+			if (bridge)
+				pci_bridge_clear_reset_sec_wait(bridge, &prev);
+
+			if (rc == -ENOTTY || rc == -EIO || rc == -ETIMEDOUT ||
+			    (bridge && pci_dev_is_disconnected(bridge)))
+				top_accessible = false;
+			else
+				top_accessible =
+					(!bridge ||
+					 pci_dev_config_accessible(bridge,
+								   "slot reset")) &&
+					(!top_child ||
+					 pci_dev_config_accessible(top_child,
+								   "slot reset"));
+
+			restore_rc = pci_reset_devs_restore(&devs,
+							    "slot reset",
+							    top_accessible);
+			if (!rc && restore_rc)
+				rc = restore_rc;
+		}
+		pci_reset_devs_aspm_end(bridge, &devs);
+		pci_reset_devs_unlock(bridge, &devs);
+	} else {
+		rc = -EAGAIN;
+	}
+
+out_free:
+	pci_dev_put(top_child);
+	pci_dev_put(bridge);
+	pci_reset_devs_free(&devs);
 	return rc;
 }
 
 static int pci_bus_reset(struct pci_bus *bus, bool probe)
 {
+	struct pci_bus *snapshot __free(pci_bus_put) = NULL;
+	struct pci_dev *bridge = NULL, *top_child = NULL;
+	LIST_HEAD(devs);
+	u32 topo_gen;
+	int top_delay = 0;
 	int ret;
 
-	if (!bus->self || !pci_bus_resettable(bus))
+	if (!bus->self)
 		return -ENOTTY;
 
-	if (probe)
-		return 0;
+	if (probe) {
+		down_read(&pci_bus_sem);
+		ret = pci_bus_resettable(bus) ? 0 : -ENOTTY;
+		up_read(&pci_bus_sem);
+		return ret;
+	}
 
-	pci_bus_lock(bus);
+	down_read(&pci_bus_sem);
+	if (!pci_bus_resettable(bus)) {
+		up_read(&pci_bus_sem);
+		return -ENOTTY;
+	}
+	snapshot = pci_bus_get(bus);
+	topo_gen = snapshot->topology_gen;
+	bridge = pci_dev_get(bus->self);
+	ret = pci_bus_collect_reset_devs_locked(bus, NULL, &devs,
+						&top_child, &top_delay);
+	up_read(&pci_bus_sem);
+	if (ret)
+		goto out_free;
+
+	pci_reset_devs_lock(bridge, &devs);
+	if (READ_ONCE(snapshot->topology_gen) != topo_gen) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
+	pci_reset_devs_aspm_begin(bridge, &devs);
 
 	might_sleep();
 
-	ret = pci_bridge_secondary_bus_reset(bus->self);
+	ret = pci_bridge_secondary_bus_reset_child(bridge, top_child,
+						   top_delay, NULL);
 
-	pci_bus_unlock(bus);
+	pci_reset_devs_aspm_end(bridge, &devs);
+out_unlock:
+	pci_reset_devs_unlock(bridge, &devs);
 
+out_free:
+	pci_dev_put(top_child);
+	pci_dev_put(bridge);
+	pci_reset_devs_free(&devs);
 	return ret;
 }
 
@@ -5816,21 +7255,63 @@ static int pci_bus_reset(struct pci_bus *bus, bool probe)
  */
 static int pci_try_reset_bus(struct pci_bus *bus)
 {
+	struct pci_bus *snapshot __free(pci_bus_put) = NULL;
+	struct pci_dev *bridge = NULL, *top_child = NULL;
+	LIST_HEAD(devs);
+	u32 topo_gen;
+	int top_delay = 0;
 	int rc;
 
 	rc = pci_bus_reset(bus, PCI_RESET_PROBE);
 	if (rc)
 		return rc;
 
-	if (pci_bus_trylock(bus)) {
-		pci_bus_save_and_disable_locked(bus);
-		might_sleep();
-		rc = pci_bridge_secondary_bus_reset(bus->self);
-		pci_bus_restore_locked(bus);
-		pci_bus_unlock(bus);
-	} else
-		rc = -EAGAIN;
+	down_read(&pci_bus_sem);
+	if (!bus->self || !pci_bus_resettable(bus)) {
+		up_read(&pci_bus_sem);
+		return -ENOTTY;
+	}
+	snapshot = pci_bus_get(bus);
+	topo_gen = snapshot->topology_gen;
+	bridge = pci_dev_get(bus->self);
+	rc = pci_bus_collect_reset_devs_locked(bus, NULL, &devs,
+					       &top_child, &top_delay);
+	up_read(&pci_bus_sem);
+	if (rc)
+		goto out_free;
 
+	if (pci_reset_devs_trylock(bridge, &devs)) {
+		if (READ_ONCE(snapshot->topology_gen) != topo_gen) {
+			rc = -EAGAIN;
+			pci_reset_devs_unlock(bridge, &devs);
+			goto out_free;
+		}
+		pci_reset_devs_aspm_begin(bridge, &devs);
+		rc = pci_reset_devs_save_and_disable(&devs);
+		if (!rc) {
+			bool top_accessible = false;
+			int restore_rc;
+
+			might_sleep();
+			rc = pci_bridge_secondary_bus_reset_child(bridge,
+								  top_child,
+								  top_delay,
+								  &top_accessible);
+			restore_rc = pci_reset_devs_restore(&devs, "bus reset",
+							    top_accessible);
+			if (!rc && restore_rc)
+				rc = restore_rc;
+		}
+		pci_reset_devs_aspm_end(bridge, &devs);
+		pci_reset_devs_unlock(bridge, &devs);
+	} else {
+		rc = -EAGAIN;
+	}
+
+out_free:
+	pci_dev_put(top_child);
+	pci_dev_put(bridge);
+	pci_reset_devs_free(&devs);
 	return rc;
 }
 

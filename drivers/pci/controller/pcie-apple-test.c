@@ -630,7 +630,7 @@ static void apple_pcie_hib_l1ss_locking_test(struct kunit *test)
 	INIT_LIST_HEAD(&pcie->hib_l1ss_pending);
 	INIT_LIST_HEAD(&pcie->hib_l1ss_rpm);
 	mutex_init(&pcie->hib_l1ss_lock);
-	INIT_WORK(&pcie->hib_l1ss_work, apple_pcie_test_noop_work);
+	INIT_DELAYED_WORK(&pcie->hib_l1ss_work, apple_pcie_test_noop_work);
 	pcie->hw = &hw;
 
 	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
@@ -915,7 +915,7 @@ static void apple_pcie_l1ss_t6050_warm_reset_test(struct kunit *test)
 	INIT_LIST_HEAD(&pcie->hib_l1ss_pending);
 	INIT_LIST_HEAD(&pcie->hib_l1ss_rpm);
 	mutex_init(&pcie->hib_l1ss_lock);
-	INIT_WORK(&pcie->hib_l1ss_work, apple_pcie_test_noop_work);
+	INIT_DELAYED_WORK(&pcie->hib_l1ss_work, apple_pcie_test_noop_work);
 
 	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
 	bus0 = kunit_kzalloc(test, sizeof(*bus0), GFP_KERNEL);

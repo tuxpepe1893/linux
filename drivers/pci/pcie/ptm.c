@@ -52,8 +52,10 @@ void pci_ptm_init(struct pci_dev *dev)
 		return;
 
 	dev->ptm_cap = ptm;
+	dev->ptm_save_required = 1;
 	atomic_set(&dev->ptm_enable_cnt, 0);
-	pci_add_ext_cap_save_buffer(dev, PCI_EXT_CAP_ID_PTM, sizeof(u32));
+	if (pci_add_ext_cap_save_buffer(dev, PCI_EXT_CAP_ID_PTM, sizeof(u32)))
+		pci_err(dev, "unable to allocate PTM save buffer\n");
 
 	pci_read_config_dword(dev, ptm + PCI_PTM_CAP, &cap);
 	dev->ptm_granularity = FIELD_GET(PCI_PTM_GRANULARITY_MASK, cap);
@@ -88,21 +90,36 @@ void pci_ptm_init(struct pci_dev *dev)
 		dev->ptm_requester = 1;
 }
 
-void pci_save_ptm_state(struct pci_dev *dev)
+int pci_save_ptm_state(struct pci_dev *dev)
 {
 	u16 ptm = dev->ptm_cap;
 	struct pci_cap_saved_state *save_state;
-	u32 *cap;
+	u32 ctrl = 0;
+	int ret;
 
 	if (!ptm)
-		return;
+		return 0;
 
 	save_state = pci_find_saved_ext_cap(dev, PCI_EXT_CAP_ID_PTM);
-	if (!save_state)
-		return;
+	if (!save_state || !save_state->staged) {
+		if (dev->ptm_save_required) {
+			pci_err(dev, "PTM save buffer not found in %s\n",
+				__func__);
+			return -ENOMEM;
+		}
+		return 0;
+	}
 
-	cap = (u32 *)&save_state->cap.data[0];
-	pci_read_config_dword(dev, ptm + PCI_PTM_CTRL, cap);
+	ret = pcibios_err_to_errno(
+		pci_read_config_dword(dev, ptm + PCI_PTM_CTRL, &ctrl));
+	if (!ret && PCI_POSSIBLE_ERROR(ctrl))
+		ret = -EIO;
+	if (ret)
+		return ret;
+
+	*(u32 *)save_state->staged = ctrl;
+	save_state->staged_valid = true;
+	return 0;
 }
 
 void pci_restore_ptm_state(struct pci_dev *dev)

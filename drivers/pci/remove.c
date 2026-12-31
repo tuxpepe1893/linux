@@ -31,6 +31,9 @@ static void pci_stop_dev(struct pci_dev *dev)
 
 static void pci_destroy_dev(struct pci_dev *dev)
 {
+	struct pci_dev *parent = NULL;
+	bool refresh_aspm_sysfs;
+
 	if (pci_dev_test_and_set_removed(dev))
 		return;
 
@@ -47,12 +50,20 @@ static void pci_destroy_dev(struct pci_dev *dev)
 	device_del(&dev->dev);
 
 	down_write(&pci_bus_sem);
+	refresh_aspm_sysfs = pcie_aspm_exit_link_state_locked(dev);
+	if (refresh_aspm_sysfs && dev->bus && dev->bus->self)
+		parent = pci_dev_get(dev->bus->self);
 	list_del(&dev->bus_list);
+	pci_bus_topology_changed(dev->bus);
 	up_write(&pci_bus_sem);
+
+	if (parent) {
+		pcie_aspm_refresh_sysfs_visibility(parent);
+		pci_dev_put(parent);
+	}
 
 	pci_doe_destroy(dev);
 	pci_ide_destroy(dev);
-	pcie_aspm_exit_link_state(dev);
 	pci_bridge_d3_update(dev);
 	pci_free_resources(dev);
 	put_device(&dev->dev);
@@ -64,6 +75,7 @@ void pci_remove_bus(struct pci_bus *bus)
 
 	down_write(&pci_bus_sem);
 	list_del(&bus->node);
+	pci_bus_topology_changed(bus);
 	pci_bus_release_busn_res(bus);
 	up_write(&pci_bus_sem);
 	if (bus->ops->remove_bus)

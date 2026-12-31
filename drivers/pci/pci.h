@@ -257,6 +257,8 @@ struct pci_cap_saved_data {
 
 struct pci_cap_saved_state {
 	struct hlist_node		next;
+	void				*staged;
+	bool				staged_valid;
 	struct pci_cap_saved_data	cap;
 };
 
@@ -276,6 +278,10 @@ struct pci_cap_saved_state *pci_find_saved_ext_cap(struct pci_dev *dev,
 void pci_update_current_state(struct pci_dev *dev, pci_power_t state);
 void pci_refresh_power_state(struct pci_dev *dev);
 int pci_power_up(struct pci_dev *dev);
+void pci_restore_bars(struct pci_dev *dev);
+int pci_restore_bars_checked(struct pci_dev *dev);
+int pci_update_resource_checked(struct pci_dev *dev, int resno);
+int pci_verify_bars(struct pci_dev *dev);
 void pci_disable_enabled_device(struct pci_dev *dev);
 int pci_finish_runtime_suspend(struct pci_dev *dev);
 void pcie_clear_device_status(struct pci_dev *dev);
@@ -288,7 +294,7 @@ void pci_dev_adjust_pme(struct pci_dev *dev);
 void pci_dev_complete_resume(struct pci_dev *pci_dev);
 void pci_config_pm_runtime_get(struct pci_dev *dev);
 void pci_config_pm_runtime_put(struct pci_dev *dev);
-void pci_pm_power_up_and_verify_state(struct pci_dev *pci_dev);
+int pci_pm_power_up_and_verify_state(struct pci_dev *pci_dev);
 void pci_pm_notify_state_change(struct pci_dev *dev, bool locked);
 void pci_pm_notify_resume(struct pci_dev *dev);
 void pci_pm_init(struct pci_dev *dev);
@@ -377,6 +383,7 @@ bool pci_hp_spurious_link_change(struct pci_dev *pdev);
 
 /* Lock for read/write access to pci device and bus lists */
 extern struct rw_semaphore pci_bus_sem;
+void pci_bus_topology_changed(struct pci_bus *bus);
 extern struct mutex pci_slot_mutex;
 
 extern raw_spinlock_t pci_lock;
@@ -588,6 +595,7 @@ void pci_reassigndev_resource_alignment(struct pci_dev *dev);
 void pci_disable_bridge_window(struct pci_dev *dev);
 struct pci_bus *pci_bus_get(struct pci_bus *bus);
 void pci_bus_put(struct pci_bus *bus);
+DEFINE_FREE(pci_bus_put, struct pci_bus *, if (_T) pci_bus_put(_T))
 
 #define PCIE_LNKCAP_SLS2SPEED(lnkcap)					\
 ({									\
@@ -938,7 +946,7 @@ struct rcec_ea {
 #endif
 
 #ifdef CONFIG_PCIE_DPC
-void pci_save_dpc_state(struct pci_dev *dev);
+int pci_save_dpc_state(struct pci_dev *dev);
 void pci_restore_dpc_state(struct pci_dev *dev);
 void pci_dpc_init(struct pci_dev *pdev);
 void dpc_process_error(struct pci_dev *pdev);
@@ -946,7 +954,7 @@ pci_ers_result_t dpc_reset_link(struct pci_dev *pdev);
 bool pci_dpc_recovered(struct pci_dev *pdev);
 unsigned int dpc_tlp_log_len(struct pci_dev *dev);
 #else
-static inline void pci_save_dpc_state(struct pci_dev *dev) { }
+static inline int pci_save_dpc_state(struct pci_dev *dev) { return 0; }
 static inline void pci_restore_dpc_state(struct pci_dev *dev) { }
 static inline void pci_dpc_init(struct pci_dev *pdev) { }
 static inline bool pci_dpc_recovered(struct pci_dev *pdev) { return false; }
@@ -1071,25 +1079,25 @@ static inline int pci_resource_num_to_vf_bar(int resno)
 
 #ifdef CONFIG_PCIE_TPH
 void pci_restore_tph_state(struct pci_dev *dev);
-void pci_save_tph_state(struct pci_dev *dev);
+int pci_save_tph_state(struct pci_dev *dev);
 void pci_no_tph(void);
 void pci_tph_init(struct pci_dev *dev);
 #else
 static inline void pci_restore_tph_state(struct pci_dev *dev) { }
-static inline void pci_save_tph_state(struct pci_dev *dev) { }
+static inline int pci_save_tph_state(struct pci_dev *dev) { return 0; }
 static inline void pci_no_tph(void) { }
 static inline void pci_tph_init(struct pci_dev *dev) { }
 #endif
 
 #ifdef CONFIG_PCIE_PTM
 void pci_ptm_init(struct pci_dev *dev);
-void pci_save_ptm_state(struct pci_dev *dev);
+int pci_save_ptm_state(struct pci_dev *dev);
 void pci_restore_ptm_state(struct pci_dev *dev);
 void pci_suspend_ptm(struct pci_dev *dev);
 void pci_resume_ptm(struct pci_dev *dev);
 #else
 static inline void pci_ptm_init(struct pci_dev *dev) { }
-static inline void pci_save_ptm_state(struct pci_dev *dev) { }
+static inline int pci_save_ptm_state(struct pci_dev *dev) { return 0; }
 static inline void pci_restore_ptm_state(struct pci_dev *dev) { }
 static inline void pci_suspend_ptm(struct pci_dev *dev) { }
 static inline void pci_resume_ptm(struct pci_dev *dev) { }
@@ -1139,37 +1147,72 @@ bool pcie_wait_for_link(struct pci_dev *pdev, bool active);
 int pcie_retrain_link(struct pci_dev *pdev, bool use_lt);
 
 /* ASPM-related functionality we need even without CONFIG_PCIEASPM */
-void pci_save_ltr_state(struct pci_dev *dev);
-void pci_restore_ltr_state(struct pci_dev *dev);
+int pci_read_ltr_state_locked(struct pci_dev *dev, u32 *val_out, bool *has_ltr);
+void pci_commit_ltr_state_locked(struct pci_dev *dev, u32 val);
+int pci_restore_ltr_state_locked(struct pci_dev *dev);
 void pci_configure_aspm_l1ss(struct pci_dev *dev);
 void pci_save_aspm_l1ss_state(struct pci_dev *dev);
-void pci_save_aspm_l1ss_state_locked(struct pci_dev *dev);
+int pci_read_aspm_l1ss_state_locked(struct pci_dev *pdev, u32 vals[4],
+				    bool *has_l1ss);
+void pci_commit_aspm_l1ss_state_vals_locked(struct pci_dev *pdev,
+					    const u32 vals[4]);
+int pci_save_aspm_l1ss_state_locked(struct pci_dev *dev);
 void pci_restore_aspm_l1ss_state(struct pci_dev *dev);
 void pci_restore_aspm_l1ss_state_locked(struct pci_dev *dev);
-unsigned long pcie_aspm_l1ss_hw_lock_irqsave(void);
-void pcie_aspm_l1ss_hw_unlock_irqrestore(unsigned long flags);
-
-#ifdef CONFIG_PCIEASPM
-void pcie_aspm_remove_cap(struct pci_dev *pdev, u32 lnkcap);
+void pci_restore_ltr_failed_locked(struct pci_dev *dev);
+void pci_restore_aspm_lnkctl_failed_locked(struct pci_dev *dev);
+void pcie_aspm_devctl2_saved_locked(struct pci_dev *dev);
 void pcie_aspm_init_dev(struct pci_dev *pdev);
 void pcie_aspm_init_link_state(struct pci_dev *pdev);
 void pcie_aspm_exit_link_state(struct pci_dev *pdev);
-void pcie_aspm_pm_state_change(struct pci_dev *pdev, bool locked);
+bool pcie_aspm_exit_link_state_locked(struct pci_dev *pdev);
 void pcie_aspm_pm_state_change_deferred(struct pci_dev *pdev);
+int pci_bridge_reconfigure_ltr(struct pci_dev *pdev);
+bool pcie_aspm_upstream_ltr_ready_locked(struct pci_dev *dev);
+void pcie_aspm_recovery_begin(struct pci_dev *pdev, u32 *reset_gen,
+			      u32 *link_gen);
+void pcie_aspm_recovery_end(struct pci_dev *pdev, bool recovered,
+			    u32 reset_gen, u32 link_gen);
+unsigned long pcie_aspm_l1ss_hw_lock_irqsave(void);
+void pcie_aspm_l1ss_hw_unlock_irqrestore(unsigned long flags);
+
+static inline bool pci_aspm_unmanaged_cache_valid(struct pci_dev *dev)
+{
+	struct pci_dev *owner;
+
+	if (!dev || !(READ_ONCE(dev->aspm_unmanaged_saved_aspmc) & 0x80))
+		return false;
+	owner = pcie_downstream_port(dev) ? dev :
+		(dev->bus ? dev->bus->self : NULL);
+	if (!owner || !READ_ONCE(owner->l1ss_unmanaged_restore_pending) ||
+	    READ_ONCE(owner->l1ss_recovery_failed) ||
+	    READ_ONCE(owner->l1ss_driver_failed))
+		return false;
+	return READ_ONCE(dev->aspm_unmanaged_cache_gen) ==
+	       READ_ONCE(owner->aspm_unmanaged_cache_gen);
+}
+
+#ifdef CONFIG_PCIEASPM
+static inline bool pci_dev_ltr_path(const struct pci_dev *dev)
+{
+	return dev->ltr_path;
+}
+void pcie_aspm_remove_cap(struct pci_dev *pdev, u32 lnkcap);
+void pcie_aspm_pm_state_change(struct pci_dev *pdev, bool locked);
 void pcie_aspm_powersave_config_link(struct pci_dev *pdev);
+void pcie_aspm_refresh_sysfs_visibility(struct pci_dev *parent);
 void pci_configure_ltr(struct pci_dev *pdev);
-void pci_bridge_reconfigure_ltr(struct pci_dev *pdev);
 void pcie_encode_t_power_on(u32 t_power_on_us, u8 *scale, u8 *value);
 #else
+static inline bool pci_dev_ltr_path(const struct pci_dev *dev)
+{
+	return true;
+}
 static inline void pcie_aspm_remove_cap(struct pci_dev *pdev, u32 lnkcap) { }
-static inline void pcie_aspm_init_dev(struct pci_dev *pdev) { }
-static inline void pcie_aspm_init_link_state(struct pci_dev *pdev) { }
-static inline void pcie_aspm_exit_link_state(struct pci_dev *pdev) { }
 static inline void pcie_aspm_pm_state_change(struct pci_dev *pdev, bool locked) { }
-static inline void pcie_aspm_pm_state_change_deferred(struct pci_dev *pdev) { }
 static inline void pcie_aspm_powersave_config_link(struct pci_dev *pdev) { }
+static inline void pcie_aspm_refresh_sysfs_visibility(struct pci_dev *parent) { }
 static inline void pci_configure_ltr(struct pci_dev *pdev) { }
-static inline void pci_bridge_reconfigure_ltr(struct pci_dev *pdev) { }
 static inline void pcie_encode_t_power_on(u32 t_power_on_us, u8 *scale, u8 *value)
 {
 	*scale = 0;
@@ -1356,7 +1399,7 @@ extern const struct attribute_group aer_attr_group;
 void pci_aer_clear_fatal_status(struct pci_dev *dev);
 int pci_aer_clear_status(struct pci_dev *dev);
 int pci_aer_raw_clear_status(struct pci_dev *dev);
-void pci_save_aer_state(struct pci_dev *dev);
+int pci_save_aer_state(struct pci_dev *dev);
 void pci_restore_aer_state(struct pci_dev *dev);
 #else
 static inline void pci_no_aer(void) { }
@@ -1365,7 +1408,7 @@ static inline void pci_aer_exit(struct pci_dev *d) { }
 static inline void pci_aer_clear_fatal_status(struct pci_dev *dev) { }
 static inline int pci_aer_clear_status(struct pci_dev *dev) { return -EINVAL; }
 static inline int pci_aer_raw_clear_status(struct pci_dev *dev) { return -EINVAL; }
-static inline void pci_save_aer_state(struct pci_dev *dev) { }
+static inline int pci_save_aer_state(struct pci_dev *dev) { return 0; }
 static inline void pci_restore_aer_state(struct pci_dev *dev) { }
 #endif
 

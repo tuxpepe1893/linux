@@ -439,10 +439,35 @@ int pcie_enable_tph(struct pci_dev *pdev, int mode)
 }
 EXPORT_SYMBOL(pcie_enable_tph);
 
+static int pcie_tph_read_cap_layout(struct pci_dev *pdev, u16 *num_entries_out)
+{
+	u32 reg = 0;
+	u32 loc;
+	int ret;
+
+	ret = pcibios_err_to_errno(
+		pci_read_config_dword(pdev, pdev->tph_cap + PCI_TPH_CAP, &reg));
+	if (!ret && PCI_POSSIBLE_ERROR(reg))
+		ret = -EIO;
+	if (ret)
+		return ret;
+
+	loc = reg & PCI_TPH_CAP_LOC_MASK;
+	if (loc == PCI_TPH_LOC_CAP)
+		*num_entries_out = FIELD_GET(PCI_TPH_CAP_ST_MASK, reg) + 1;
+	else if (loc == PCI_TPH_LOC_NONE || loc == PCI_TPH_LOC_MSIX)
+		*num_entries_out = 0;
+	else
+		return -EIO;
+
+	return 0;
+}
+
 void pci_restore_tph_state(struct pci_dev *pdev)
 {
 	struct pci_cap_saved_state *save_state;
-	int num_entries, i, offset;
+	u16 num_entries, i;
+	int offset;
 	u16 *st_entry;
 	u32 *cap;
 
@@ -453,15 +478,15 @@ void pci_restore_tph_state(struct pci_dev *pdev)
 		return;
 
 	save_state = pci_find_saved_ext_cap(pdev, PCI_EXT_CAP_ID_TPH);
-	if (!save_state)
+	if (!save_state || save_state->cap.size < sizeof(u32))
 		return;
 
-	/* Restore control register and all ST entries */
+	/* Restore control register and validated ST entries from saved layout */
+	num_entries = (save_state->cap.size - sizeof(u32)) / sizeof(u16);
 	cap = &save_state->cap.data[0];
 	pci_write_config_dword(pdev, pdev->tph_cap + PCI_TPH_CTRL, *cap++);
 	st_entry = (u16 *)cap;
 	offset = PCI_TPH_BASE_SIZEOF;
-	num_entries = pcie_tph_get_st_table_size(pdev);
 	for (i = 0; i < num_entries; i++) {
 		pci_write_config_word(pdev, pdev->tph_cap + offset,
 				      *st_entry++);
@@ -469,36 +494,62 @@ void pci_restore_tph_state(struct pci_dev *pdev)
 	}
 }
 
-void pci_save_tph_state(struct pci_dev *pdev)
+int pci_save_tph_state(struct pci_dev *pdev)
 {
 	struct pci_cap_saved_state *save_state;
-	int num_entries, i, offset;
+	u16 num_entries, i;
+	u32 expected_size;
+	int offset, ret;
 	u16 *st_entry;
 	u32 *cap;
 
 	if (!pdev->tph_cap)
-		return;
+		return 0;
 
 	if (!pdev->tph_enabled)
-		return;
+		return 0;
 
 	save_state = pci_find_saved_ext_cap(pdev, PCI_EXT_CAP_ID_TPH);
-	if (!save_state)
-		return;
+	if (!save_state || !save_state->staged) {
+		pci_err(pdev, "TPH save buffer not found in %s\n", __func__);
+		return -ENOMEM;
+	}
+
+	ret = pcie_tph_read_cap_layout(pdev, &num_entries);
+	if (ret)
+		return ret;
+
+	expected_size = sizeof(u32) + (u32)num_entries * sizeof(u16);
+	if (save_state->cap.size != expected_size) {
+		pci_err(pdev, "TPH save buffer size mismatch (%u != %u)\n",
+			save_state->cap.size, expected_size);
+		return -EIO;
+	}
 
 	/* Save control register */
-	cap = &save_state->cap.data[0];
-	pci_read_config_dword(pdev, pdev->tph_cap + PCI_TPH_CTRL, cap++);
+	cap = (u32 *)save_state->staged;
+	ret = pcibios_err_to_errno(
+		pci_read_config_dword(pdev, pdev->tph_cap + PCI_TPH_CTRL, cap));
+	if (!ret && PCI_POSSIBLE_ERROR(*cap))
+		ret = -EIO;
+	if (ret)
+		return ret;
+	cap++;
 
 	/* Save all ST entries in extended capability structure */
 	st_entry = (u16 *)cap;
 	offset = PCI_TPH_BASE_SIZEOF;
-	num_entries = pcie_tph_get_st_table_size(pdev);
 	for (i = 0; i < num_entries; i++) {
-		pci_read_config_word(pdev, pdev->tph_cap + offset,
-				     st_entry++);
+		ret = pcibios_err_to_errno(
+			pci_read_config_word(pdev, pdev->tph_cap + offset,
+					     st_entry++));
+		if (ret)
+			return ret;
 		offset += sizeof(u16);
 	}
+
+	save_state->staged_valid = true;
+	return 0;
 }
 
 void pci_no_tph(void)
@@ -510,14 +561,23 @@ void pci_no_tph(void)
 
 void pci_tph_init(struct pci_dev *pdev)
 {
-	int num_entries;
+	u16 num_entries;
 	u32 save_size;
+	int ret;
 
 	pdev->tph_cap = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_TPH);
 	if (!pdev->tph_cap)
 		return;
 
-	num_entries = pcie_tph_get_st_table_size(pdev);
-	save_size = sizeof(u32) + num_entries * sizeof(u16);
-	pci_add_ext_cap_save_buffer(pdev, PCI_EXT_CAP_ID_TPH, save_size);
+	ret = pcie_tph_read_cap_layout(pdev, &num_entries);
+	if (ret) {
+		pci_err(pdev, "unable to read TPH capability layout (%d)\n",
+			ret);
+		return;
+	}
+
+	save_size = sizeof(u32) + (u32)num_entries * sizeof(u16);
+	ret = pci_add_ext_cap_save_buffer(pdev, PCI_EXT_CAP_ID_TPH, save_size);
+	if (ret)
+		pci_err(pdev, "unable to allocate TPH save buffer (%d)\n", ret);
 }

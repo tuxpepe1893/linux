@@ -585,10 +585,13 @@ static void pci_device_shutdown(struct device *dev)
  */
 static int pci_restore_standard_config(struct pci_dev *pci_dev)
 {
-	pci_update_current_state(pci_dev, PCI_UNKNOWN);
+	int error;
 
-	if (pci_dev->current_state != PCI_D0) {
-		int error = pci_set_power_state(pci_dev, PCI_D0);
+	error = pci_pm_power_up_and_verify_state(pci_dev);
+	if (error < 0)
+		return error;
+	if (error > 0 && !READ_ONCE(pci_dev->saved_state_valid)) {
+		error = pci_restore_bars_checked(pci_dev);
 		if (error)
 			return error;
 	}
@@ -604,18 +607,153 @@ static int pci_restore_standard_config(struct pci_dev *pci_dev)
 
 /* Auxiliary functions used for system resume and run-time resume */
 
+static void pci_pm_record_required_cmd(struct pci_dev *pci_dev)
+{
+	u16 cmd = 0;
+
+	pci_dev->pm_required_cmd = 0;
+	pci_dev->pm_required_cmd_valid = 0;
+	if (!pci_is_enabled(pci_dev))
+		return;
+	if (pcibios_err_to_errno(pci_read_config_word(pci_dev, PCI_COMMAND,
+						      &cmd)) ||
+	    PCI_POSSIBLE_ERROR(cmd))
+		return;
+	pci_dev->pm_required_cmd = cmd & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY);
+	pci_dev->pm_required_cmd_valid = 1;
+}
+
+static bool pci_pm_command_decode_ok(struct pci_dev *pci_dev, u16 cmd)
+{
+	struct resource *r;
+	u16 required_mask = 0;
+	int i;
+
+	if (PCI_POSSIBLE_ERROR(cmd))
+		return false;
+	if (!pci_is_enabled(pci_dev))
+		return true;
+
+	if (pci_dev->pm_required_cmd_valid) {
+		required_mask = pci_dev->pm_required_cmd;
+	} else {
+		pci_dev_for_each_resource(pci_dev, r, i) {
+			if (!(r->flags & (IORESOURCE_IO | IORESOURCE_MEM)))
+				continue;
+			if (pci_resource_is_optional(pci_dev, i))
+				continue;
+			if (!r->parent)
+				continue;
+			if (r->flags & IORESOURCE_IO)
+				required_mask |= PCI_COMMAND_IO;
+			if ((r->flags & IORESOURCE_MEM) &&
+			    !pci_dev->no_command_memory)
+				required_mask |= PCI_COMMAND_MEMORY;
+		}
+	}
+
+	if (pci_dev->is_busmaster)
+		required_mask |= PCI_COMMAND_MASTER;
+
+	return (cmd & required_mask) == required_mask;
+}
+
+static bool pci_pm_device_operational_d0(struct pci_dev *pci_dev)
+{
+	u16 cmd = 0;
+
+	if (pci_channel_offline(pci_dev))
+		return false;
+
+	pci_update_current_state(pci_dev, pci_dev->current_state);
+	if (READ_ONCE(pci_dev->current_state) != PCI_D0)
+		return false;
+
+	if (pcibios_err_to_errno(pci_read_config_word(pci_dev, PCI_COMMAND,
+						      &cmd)) ||
+	    !pci_pm_command_decode_ok(pci_dev, cmd))
+		return false;
+
+	return true;
+}
+
+static int pci_pm_rollback_prepare_d0(struct pci_dev *pci_dev,
+				      bool restore_saved)
+{
+	u16 cmd = 0;
+	int ret, pup_ret;
+
+	pup_ret = pci_pm_power_up_and_verify_state(pci_dev);
+	if (pup_ret < 0)
+		return pup_ret;
+
+	if (restore_saved && READ_ONCE(pci_dev->saved_state_valid)) {
+		pci_restore_state(pci_dev);
+		if (pup_ret > 0) {
+			ret = pci_verify_bars(pci_dev);
+			if (ret)
+				return ret;
+		}
+	} else if (pup_ret > 0) {
+		ret = pci_restore_bars_checked(pci_dev);
+		if (ret)
+			return ret;
+	}
+
+	if (pci_channel_offline(pci_dev))
+		return -EIO;
+
+	ret = pcibios_err_to_errno(pci_read_config_word(pci_dev, PCI_COMMAND,
+							&cmd));
+	if (ret || !pci_pm_command_decode_ok(pci_dev, cmd))
+		return ret ?: -EIO;
+
+	return 0;
+}
+
 static void pci_pm_default_resume(struct pci_dev *pci_dev)
 {
 	pci_fixup_device(pci_fixup_resume, pci_dev);
 	pci_enable_wake(pci_dev, PCI_D0, false);
 }
 
-static void pci_pm_default_resume_early(struct pci_dev *pci_dev)
+static int pci_pm_default_resume_early(struct pci_dev *pci_dev)
 {
-	pci_pm_power_up_and_verify_state(pci_dev);
+	int ret;
+
+	ret = pci_pm_power_up_and_verify_state(pci_dev);
+	if (ret < 0) {
+		WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+		pci_err(pci_dev,
+			"failed to verify D0 during early resume (%d); skipping restore\n",
+			ret);
+		return ret;
+	}
+	if (ret > 0 && !READ_ONCE(pci_dev->saved_state_valid)) {
+		ret = pci_restore_bars_checked(pci_dev);
+		if (ret) {
+			WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+			pci_err(pci_dev,
+				"failed to verify BAR restoration during early resume (%d)\n",
+				ret);
+			return ret;
+		}
+	}
 	pci_restore_state(pci_dev);
+	if (ret > 0 && READ_ONCE(pci_dev->saved_state_valid)) {
+		ret = pci_verify_bars(pci_dev);
+		if (ret) {
+			WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+			pci_err(pci_dev,
+				"failed to verify restored BARs during early resume (%d)\n",
+				ret);
+			return ret;
+		}
+	}
+	WRITE_ONCE(pci_dev->pm_resume_failed, 0);
 	pci_pme_restore(pci_dev);
 	pci_pm_notify_resume(pci_dev);
+	return 0;
 }
 
 static void pci_pm_bridge_power_up_actions(struct pci_dev *pci_dev)
@@ -713,8 +851,12 @@ static int pci_legacy_suspend_late(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 
-	if (!pci_dev->state_saved)
-		pci_save_state(pci_dev);
+	if (!pci_dev->state_saved) {
+		int error = pci_save_state(pci_dev);
+
+		if (error)
+			return error;
+	}
 
 	pci_pm_set_unknown_state(pci_dev);
 
@@ -833,15 +975,22 @@ static void pci_pm_complete(struct device *dev)
 /**
  * pci_pm_suspend_noirq_common - prepare a device to enter a low-power state
  * @pci_dev: pci device
+ * @skip_bus_pm: set to true if bus-level power management should be skipped
  *
  * Save the device state and decide whether bus-level power management should
- * skipped. Returns true if bus-level power management should be skipped,
- * false otherwise.
+ * be skipped. Returns 0 on success or a negative error code if saving PCI
+ * state fails.
  */
-static bool pci_pm_suspend_noirq_common(struct pci_dev *pci_dev)
+static int pci_pm_suspend_noirq_common(struct pci_dev *pci_dev,
+				       bool *skip_bus_pm)
 {
+	*skip_bus_pm = false;
+
 	if (!pci_dev->state_saved) {
-		pci_save_state(pci_dev);
+		int error = pci_save_state(pci_dev);
+
+		if (error)
+			return error;
 
 		/*
 		 * If the device is a bridge with a child in D0 below it,
@@ -868,10 +1017,10 @@ static bool pci_pm_suspend_noirq_common(struct pci_dev *pci_dev)
 
 	if (pci_dev->skip_bus_pm && pm_suspend_no_platform()) {
 		pci_dbg(pci_dev, "PCI PM: Skipped\n");
-		return true;
+		*skip_bus_pm = true;
 	}
 
-	return false;
+	return 0;
 }
 #endif /* CONFIG_SUSPEND || CONFIG_HIBERNATE_CALLBACKS */
 
@@ -895,6 +1044,7 @@ static int pci_pm_suspend(struct device *dev)
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 
 	pci_dev->skip_bus_pm = false;
+	WRITE_ONCE(pci_dev->pm_resume_failed, 0);
 
 	/*
 	 * Disabling PTM allows some systems, e.g., Intel mobile chips
@@ -924,7 +1074,10 @@ static int pci_pm_suspend(struct device *dev)
 	 * better to resume the device from runtime suspend here.
 	 */
 	if (!dev_pm_smart_suspend(dev) || pci_dev_need_resume(pci_dev)) {
-		pm_runtime_resume(dev);
+		int error = pm_runtime_resume(dev);
+
+		if (error < 0)
+			return error;
 		pci_dev->state_saved = false;
 	} else {
 		pci_dev_adjust_pme(pci_dev);
@@ -965,6 +1118,8 @@ static int pci_pm_suspend_noirq(struct device *dev)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 	bool skip_bus_pm;
+	bool driver_suspended = false;
+	int error;
 
 	if (dev_pm_skip_suspend(dev))
 		return 0;
@@ -979,19 +1134,23 @@ static int pci_pm_suspend_noirq(struct device *dev)
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_suspend_late(dev);
 
+	pci_pm_record_required_cmd(pci_dev);
+
 	if (!pm) {
-		pci_save_state(pci_dev);
+		error = pci_save_state(pci_dev);
+		if (error)
+			return error;
 		goto set_unknown;
 	}
 
 	if (pm->suspend_noirq) {
 		pci_power_t prev = pci_dev->current_state;
-		int error;
 
 		error = pm->suspend_noirq(dev);
 		suspend_report_result(dev, pm->suspend_noirq, error);
 		if (error)
 			return error;
+		driver_suspended = true;
 
 		if (!pci_dev->state_saved && pci_dev->current_state != PCI_D0
 		    && pci_dev->current_state != PCI_UNKNOWN) {
@@ -1002,7 +1161,29 @@ static int pci_pm_suspend_noirq(struct device *dev)
 		}
 	}
 
-	skip_bus_pm = pci_pm_suspend_noirq_common(pci_dev);
+	error = pci_pm_suspend_noirq_common(pci_dev, &skip_bus_pm);
+	if (error) {
+		if (driver_suspended && pm && pm->resume_noirq) {
+			int perr = pci_pm_rollback_prepare_d0(pci_dev, false);
+
+			if (perr) {
+				WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+				pci_err(pci_dev,
+					"failed to restore D0/access before suspend_noirq rollback (%d; original save error %d)\n",
+					perr, error);
+			} else {
+				int rerr = pm->resume_noirq(dev);
+
+				if (rerr) {
+					WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+					pci_err(pci_dev,
+						"failed to roll back suspend_noirq via %pS (%d; original save error %d)\n",
+						pm->resume_noirq, rerr, error);
+				}
+			}
+		}
+		return error;
+	}
 
 	if (skip_bus_pm)
 		goto Fixup;
@@ -1045,12 +1226,16 @@ static int pci_pm_resume_noirq(struct device *dev)
 	pci_power_t prev_state = pci_dev->current_state;
 	bool skip_bus_pm = pci_dev->skip_bus_pm;
 
-	if (dev_pm_skip_resume(dev))
+	if (dev_pm_skip_resume(dev)) {
+		WRITE_ONCE(pci_dev->pm_resume_failed, 0);
 		return 0;
+	}
 
 	/* Keep the driver's recovery callbacks, but leave config to the host. */
-	if (pci_pm_config_unavailable(pci_dev))
+	if (pci_pm_config_unavailable(pci_dev)) {
+		WRITE_ONCE(pci_dev->pm_resume_failed, 0);
 		return pm_generic_resume_noirq(dev);
+	}
 
 	/*
 	 * In the suspend-to-idle case, devices left in D0 during suspend will
@@ -1058,8 +1243,14 @@ static int pci_pm_resume_noirq(struct device *dev)
 	 * configuration here and attempting to put them into D0 again is
 	 * pointless, so avoid doing that.
 	 */
-	if (!(skip_bus_pm && pm_suspend_no_platform()))
-		pci_pm_default_resume_early(pci_dev);
+	if (!(skip_bus_pm && pm_suspend_no_platform())) {
+		int error = pci_pm_default_resume_early(pci_dev);
+
+		if (error)
+			return error;
+	} else {
+		WRITE_ONCE(pci_dev->pm_resume_failed, 0);
+	}
 
 	pci_fixup_device(pci_fixup_resume_early, pci_dev);
 	pcie_pme_root_status_cleanup(pci_dev);
@@ -1078,8 +1269,14 @@ static int pci_pm_resume_noirq(struct device *dev)
 
 static int pci_pm_resume_early(struct device *dev)
 {
+	struct pci_dev *pci_dev = to_pci_dev(dev);
+
 	if (dev_pm_skip_resume(dev))
 		return 0;
+
+	if (!pci_pm_config_unavailable(pci_dev) &&
+	    READ_ONCE(pci_dev->pm_resume_failed))
+		return -EIO;
 
 	return pm_generic_resume_early(dev);
 }
@@ -1093,12 +1290,21 @@ static int pci_pm_resume(struct device *dev)
 	if (pci_pm_config_unavailable(pci_dev))
 		return pm_generic_resume(dev);
 
+	if (READ_ONCE(pci_dev->pm_resume_failed))
+		return -EIO;
+
 	/*
 	 * This is necessary for the suspend error path in which resume is
 	 * called without restoring the standard config registers of the device.
 	 */
-	if (pci_dev->state_saved)
-		pci_restore_standard_config(pci_dev);
+	if (pci_dev->state_saved) {
+		int error = pci_restore_standard_config(pci_dev);
+
+		if (error) {
+			WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+			return error;
+		}
+	}
 
 	pci_resume_ptm(pci_dev);
 
@@ -1134,6 +1340,9 @@ static int pci_pm_freeze(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+	int error;
+
+	WRITE_ONCE(pci_dev->pm_resume_failed, 0);
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_suspend(dev, PMSG_FREEZE);
@@ -1153,12 +1362,12 @@ static int pci_pm_freeze(struct device *dev)
 	 * so it is better to ensure that the state saved in the image will be
 	 * always consistent with that.
 	 */
-	pm_runtime_resume(dev);
+	error = pm_runtime_resume(dev);
+	if (error < 0)
+		return error;
 	pci_dev->state_saved = false;
 
 	if (pm->freeze) {
-		int error;
-
 		error = pm->freeze(dev);
 		suspend_report_result(dev, pm->freeze, error);
 		if (error)
@@ -1172,9 +1381,12 @@ static int pci_pm_freeze_noirq(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+	bool driver_frozen = false;
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_suspend_late(dev);
+
+	pci_pm_record_required_cmd(pci_dev);
 
 	if (pm && pm->freeze_noirq) {
 		int error;
@@ -1183,10 +1395,38 @@ static int pci_pm_freeze_noirq(struct device *dev)
 		suspend_report_result(dev, pm->freeze_noirq, error);
 		if (error)
 			return error;
+		driver_frozen = true;
 	}
 
-	if (!pci_dev->state_saved)
-		pci_save_state(pci_dev);
+	if (!pci_dev->state_saved) {
+		int error = pci_save_state(pci_dev);
+
+		if (error) {
+			if (driver_frozen && pm && pm->thaw_noirq) {
+				int perr = pci_pm_rollback_prepare_d0(pci_dev,
+								      false);
+
+				if (perr) {
+					WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+					pci_err(pci_dev,
+						"failed to restore D0/access before freeze_noirq rollback (%d; original save error %d)\n",
+						perr, error);
+				} else {
+					int rerr = pm->thaw_noirq(dev);
+
+					if (rerr) {
+						WRITE_ONCE(pci_dev->pm_resume_failed,
+							   1);
+						pci_err(pci_dev,
+							"failed to roll back freeze_noirq via %pS (%d; original save error %d)\n",
+							pm->thaw_noirq, rerr,
+							error);
+					}
+				}
+			}
+			return error;
+		}
+	}
 
 	pci_pm_set_unknown_state(pci_dev);
 
@@ -1197,6 +1437,7 @@ static int pci_pm_thaw_noirq(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+	int error;
 
 	/*
 	 * The pm->thaw_noirq() callback assumes the device has been
@@ -1207,8 +1448,36 @@ static int pci_pm_thaw_noirq(struct device *dev)
 	 * in case the driver's "freeze" callbacks put it into a low-power
 	 * state.
 	 */
-	pci_pm_power_up_and_verify_state(pci_dev);
+	error = pci_pm_power_up_and_verify_state(pci_dev);
+	if (error < 0) {
+		WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+		pci_err(pci_dev,
+			"failed to verify D0 during thaw_noirq (%d); skipping restore\n",
+			error);
+		return error;
+	}
+	if (error > 0 && !READ_ONCE(pci_dev->saved_state_valid)) {
+		error = pci_restore_bars_checked(pci_dev);
+		if (error) {
+			WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+			pci_err(pci_dev,
+				"failed to verify BAR restoration during thaw_noirq (%d)\n",
+				error);
+			return error;
+		}
+	}
 	pci_restore_state(pci_dev);
+	if (error > 0 && READ_ONCE(pci_dev->saved_state_valid)) {
+		error = pci_verify_bars(pci_dev);
+		if (error) {
+			WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+			pci_err(pci_dev,
+				"failed to verify restored BARs during thaw_noirq (%d)\n",
+				error);
+			return error;
+		}
+	}
+	WRITE_ONCE(pci_dev->pm_resume_failed, 0);
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return 0;
@@ -1224,6 +1493,9 @@ static int pci_pm_thaw(struct device *dev)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 	int error = 0;
+
+	if (READ_ONCE(pci_dev->pm_resume_failed))
+		return -EIO;
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_resume(dev);
@@ -1244,6 +1516,7 @@ static int pci_pm_poweroff(struct device *dev)
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 
 	pci_dev->skip_bus_pm = false;
+	WRITE_ONCE(pci_dev->pm_resume_failed, 0);
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_suspend(dev, PMSG_HIBERNATE);
@@ -1255,7 +1528,10 @@ static int pci_pm_poweroff(struct device *dev)
 
 	/* The reason to do that is the same as in pci_pm_suspend(). */
 	if (!dev_pm_smart_suspend(dev) || pci_dev_need_resume(pci_dev)) {
-		pm_runtime_resume(dev);
+		int error = pm_runtime_resume(dev);
+
+		if (error < 0)
+			return error;
 		pci_dev->state_saved = false;
 	} else {
 		pci_dev_adjust_pme(pci_dev);
@@ -1288,12 +1564,16 @@ static int pci_pm_poweroff_noirq(struct device *dev)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 	bool skip_bus_pm;
+	bool driver_powered_off = false;
+	int error;
 
 	if (dev_pm_skip_suspend(dev))
 		return 0;
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_suspend_late(dev);
+
+	pci_pm_record_required_cmd(pci_dev);
 
 	if (!pm) {
 		pci_fixup_device(pci_fixup_suspend_late, pci_dev);
@@ -1302,12 +1582,12 @@ static int pci_pm_poweroff_noirq(struct device *dev)
 
 	if (pm->poweroff_noirq) {
 		pci_power_t prev = pci_dev->current_state;
-		int error;
 
 		error = pm->poweroff_noirq(dev);
 		suspend_report_result(dev, pm->poweroff_noirq, error);
 		if (error)
 			return error;
+		driver_powered_off = true;
 
 		if (!pci_dev->state_saved && pci_dev->current_state != PCI_D0
 		    && pci_dev->current_state != PCI_UNKNOWN) {
@@ -1318,7 +1598,29 @@ static int pci_pm_poweroff_noirq(struct device *dev)
 		}
 	}
 
-	skip_bus_pm = pci_pm_suspend_noirq_common(pci_dev);
+	error = pci_pm_suspend_noirq_common(pci_dev, &skip_bus_pm);
+	if (error) {
+		if (driver_powered_off && pm && pm->restore_noirq) {
+			int perr = pci_pm_rollback_prepare_d0(pci_dev, false);
+
+			if (perr) {
+				WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+				pci_err(pci_dev,
+					"failed to restore D0/access before poweroff_noirq rollback (%d; original save error %d)\n",
+					perr, error);
+			} else {
+				int rerr = pm->restore_noirq(dev);
+
+				if (rerr) {
+					WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+					pci_err(pci_dev,
+						"failed to roll back poweroff_noirq via %pS (%d; original save error %d)\n",
+						pm->restore_noirq, rerr, error);
+				}
+			}
+		}
+		return error;
+	}
 	if (skip_bus_pm)
 		goto Fixup;
 
@@ -1341,8 +1643,11 @@ static int pci_pm_restore_noirq(struct device *dev)
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 	pci_power_t prev_state = pci_dev->current_state;
 	bool skip_bus_pm = pci_dev->skip_bus_pm;
+	int error;
 
-	pci_pm_default_resume_early(pci_dev);
+	error = pci_pm_default_resume_early(pci_dev);
+	if (error)
+		return error;
 	pci_fixup_device(pci_fixup_resume_early, pci_dev);
 
 	if (!skip_bus_pm && prev_state == PCI_D3cold)
@@ -1362,12 +1667,21 @@ static int pci_pm_restore(struct device *dev)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 
+	if (READ_ONCE(pci_dev->pm_resume_failed))
+		return -EIO;
+
 	/*
 	 * This is necessary for the hibernation error path in which restore is
 	 * called without restoring the standard config registers of the device.
 	 */
-	if (pci_dev->state_saved)
-		pci_restore_standard_config(pci_dev);
+	if (pci_dev->state_saved) {
+		int error = pci_restore_standard_config(pci_dev);
+
+		if (error) {
+			WRITE_ONCE(pci_dev->pm_resume_failed, 1);
+			return error;
+		}
+	}
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_resume(dev);
@@ -1400,13 +1714,60 @@ static int pci_pm_restore(struct device *dev)
 
 #ifdef CONFIG_PM
 
+#define PCI_PM_SAVE_MAX_RETRIES	3
+
+static bool pci_pm_save_error_retryable(int error)
+{
+	return error == -EIO || error == -ETIMEDOUT ||
+	       error == -EBUSY || error == -EAGAIN;
+}
+
+/**
+ * pci_pm_classify_save_error - Shared runtime-suspend save/transition retry classifier
+ * @pci_dev: PCI device whose runtime suspend save or power transition failed
+ * @error: original negative error code
+ * @rollback_ok: whether D0/state/driver rollback succeeded
+ * @operational_d0: whether the device is verified operational in D0
+ *
+ * Returns -EBUSY (and refreshes last_busy) strictly for retryable errors while
+ * within PCI_PM_SAVE_MAX_RETRIES on a verified operational D0 device. Converts
+ * exhausted transient failures (including native -EBUSY/-EAGAIN) or failed
+ * rollback/D0 into non-retryable errors and preserves structural failures such
+ * as -ENOMEM/-EINVAL.
+ */
+int pci_pm_classify_save_error(struct pci_dev *pci_dev, int error,
+			       bool rollback_ok, bool operational_d0)
+{
+	if (!operational_d0 || !rollback_ok)
+		return (error == -EBUSY || error == -EAGAIN) ? -EIO : error;
+
+	if (pci_pm_save_error_retryable(error) &&
+	    pci_dev->pm_save_retry_count < PCI_PM_SAVE_MAX_RETRIES) {
+		pci_dev->pm_save_retry_count++;
+		pm_runtime_mark_last_busy(&pci_dev->dev);
+		return -EBUSY;
+	}
+
+	if (error == -EBUSY || error == -EAGAIN)
+		return -EIO;
+	return error;
+}
+EXPORT_SYMBOL_GPL(pci_pm_classify_save_error);
+
 static int pci_pm_runtime_suspend(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 	pci_power_t prev = pci_dev->current_state;
+	bool driver_suspended = false;
+	bool save_failed = false;
+	bool finish_failed = false;
+	bool rollback_ok = true;
+	bool ptm_resumed = false;
+	bool operational_d0;
 	int error;
 
+	pci_pm_record_required_cmd(pci_dev);
 	pci_suspend_ptm(pci_dev);
 
 	/*
@@ -1415,7 +1776,12 @@ static int pci_pm_runtime_suspend(struct device *dev)
 	 * Save its config space in case that happens.
 	 */
 	if (!pci_dev->driver) {
-		pci_save_state(pci_dev);
+		error = pci_save_state(pci_dev);
+		if (error) {
+			save_failed = true;
+			goto err_cleanup;
+		}
+		pci_dev->pm_save_retry_count = 0;
 		return 0;
 	}
 
@@ -1430,12 +1796,13 @@ static int pci_pm_runtime_suspend(struct device *dev)
 		if (error == -EBUSY || error == -EAGAIN) {
 			pci_dbg(pci_dev, "can't suspend now (%ps returned %d)\n",
 				pm->runtime_suspend, error);
-			return error;
+			goto err_cleanup;
 		} else if (error) {
 			pci_err(pci_dev, "can't suspend (%ps returned %d)\n",
 				pm->runtime_suspend, error);
-			return error;
+			goto err_cleanup;
 		}
+		driver_suspended = true;
 	}
 
 	pci_fixup_device(pci_fixup_suspend, pci_dev);
@@ -1446,15 +1813,75 @@ static int pci_pm_runtime_suspend(struct device *dev)
 		pci_WARN_ONCE(pci_dev, pci_dev->current_state != prev,
 			      "PCI PM: State of device not saved by %pS\n",
 			      pm->runtime_suspend);
+		pci_dev->pm_save_retry_count = 0;
 		return 0;
 	}
 
 	if (!pci_dev->state_saved) {
-		pci_save_state(pci_dev);
-		pci_finish_runtime_suspend(pci_dev);
+		error = pci_save_state(pci_dev);
+		if (error) {
+			save_failed = true;
+			pci_warn(pci_dev,
+				 "runtime suspend PCI state save failed (%d); rolling back\n",
+				 error);
+			goto err_cleanup;
+		}
+		error = pci_finish_runtime_suspend(pci_dev);
+		if (error) {
+			finish_failed = true;
+			pci_warn(pci_dev,
+				 "runtime suspend power transition failed (%d); rolling back\n",
+				 error);
+			goto err_cleanup;
+		}
+		pci_dev->pm_save_retry_count = 0;
+	} else {
+		pci_dev->pm_save_retry_count = 0;
 	}
 
 	return 0;
+
+err_cleanup:
+	if (save_failed || finish_failed) {
+		int perr = pci_pm_rollback_prepare_d0(pci_dev, finish_failed);
+
+		if (perr) {
+			rollback_ok = false;
+			pci_err(pci_dev,
+				"failed to restore D0/access for runtime_suspend rollback (%d; original error %d)\n",
+				perr, error);
+		} else if (driver_suspended) {
+			if (pm && pm->runtime_resume) {
+				int rerr;
+
+				pci_resume_ptm(pci_dev);
+				ptm_resumed = true;
+				rerr = pm->runtime_resume(dev);
+				if (rerr) {
+					rollback_ok = false;
+					pci_err(pci_dev,
+						"failed to roll back runtime_suspend via %pS (%d; original error %d)\n",
+						pm->runtime_resume, rerr,
+						error);
+				}
+			} else {
+				rollback_ok = false;
+			}
+		}
+	}
+
+	/* Final checked D0 refresh; resume PTM strictly once if operational. */
+	operational_d0 = pci_pm_device_operational_d0(pci_dev);
+	if (operational_d0 && !ptm_resumed) {
+		pci_resume_ptm(pci_dev);
+		ptm_resumed = true;
+	}
+	if (save_failed || finish_failed)
+		return pci_pm_classify_save_error(pci_dev, error, rollback_ok,
+						  operational_d0);
+	if (!operational_d0 && (error == -EBUSY || error == -EAGAIN))
+		return -EIO;
+	return error;
 }
 
 static int pci_pm_runtime_resume(struct device *dev)
@@ -1469,7 +1896,10 @@ static int pci_pm_runtime_resume(struct device *dev)
 	 * to a driver because although we left it in D0, it may have gone to
 	 * D3cold when the bridge above it runtime suspended.
 	 */
-	pci_pm_default_resume_early(pci_dev);
+	error = pci_pm_default_resume_early(pci_dev);
+	if (error)
+		return error;
+	pci_dev->pm_save_retry_count = 0;
 	pci_resume_ptm(pci_dev);
 
 	if (!pci_dev->driver)

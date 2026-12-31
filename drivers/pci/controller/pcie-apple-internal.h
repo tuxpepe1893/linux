@@ -409,7 +409,7 @@ struct apple_pcie {
 	struct mutex		l1ss_hold_lock;
 	unsigned int		l1ss_hold_count;
 	bool			hib_l1ss_held;
-	struct work_struct	hib_l1ss_work;
+	struct delayed_work	hib_l1ss_work;
 	struct notifier_block	hib_l1ss_pci_nb;
 	atomic_t		hib_l1ss_pending_cnt;
 	bool			hib_l1ss_closing;

@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
+#include <linux/slab.h>
 #include <linux/aer.h>
 #include "portdrv.h"
 #include "../pci.h"
@@ -86,18 +87,6 @@ static int report_error_detected(struct pci_dev *dev,
 	return 0;
 }
 
-static int pci_pm_runtime_get_sync(struct pci_dev *pdev, void *data)
-{
-	pm_runtime_get_sync(&pdev->dev);
-	return 0;
-}
-
-static int pci_pm_runtime_put(struct pci_dev *pdev, void *data)
-{
-	pm_runtime_put(&pdev->dev);
-	return 0;
-}
-
 static int report_frozen_detected(struct pci_dev *dev, void *data)
 {
 	return report_error_detected(dev, pci_channel_io_frozen, data);
@@ -145,16 +134,21 @@ out:
 	return 0;
 }
 
-static int report_slot_reset(struct pci_dev *dev, void *data)
+static pci_ers_result_t report_slot_reset_dev(struct pci_dev *dev,
+					      enum pci_ers_result *result)
 {
 	struct pci_driver *pdrv;
-	pci_ers_result_t vote, *result = data;
+	pci_ers_result_t vote = PCI_ERS_RESULT_NONE;
 	const struct pci_error_handlers *err_handler;
 
 	device_lock(&dev->dev);
 	pdrv = dev->driver;
-	if (!pci_dev_set_io_state(dev, pci_channel_io_normal) ||
-	    !pdrv || !pdrv->err_handler || !pdrv->err_handler->slot_reset)
+	if (!pci_dev_set_io_state(dev, pci_channel_io_normal)) {
+		vote = PCI_ERS_RESULT_DISCONNECT;
+		*result = merge_result(*result, vote);
+		goto out;
+	}
+	if (!pdrv || !pdrv->err_handler || !pdrv->err_handler->slot_reset)
 		goto out;
 
 	err_handler = pdrv->err_handler;
@@ -162,7 +156,7 @@ static int report_slot_reset(struct pci_dev *dev, void *data)
 	*result = merge_result(*result, vote);
 out:
 	device_unlock(&dev->dev);
-	return 0;
+	return vote;
 }
 
 static int report_resume(struct pci_dev *dev, void *data)
@@ -184,27 +178,211 @@ out:
 	return 0;
 }
 
-/**
- * pci_walk_bridge - walk bridges potentially AER affected
- * @bridge:	bridge which may be a Port, an RCEC, or an RCiEP
- * @cb:		callback to be called for each device found
- * @userdata:	arbitrary pointer to be passed to callback
- *
- * If the device provided is a bridge, walk the subordinate bus, including
- * any bridged devices on buses under this bus.  Call the provided callback
- * on each device found.
- *
- * If the device provided has no subordinate bus, e.g., an RCEC or RCiEP,
- * call the callback on the device itself.
- */
-static void pci_walk_bridge(struct pci_dev *bridge,
-			    int (*cb)(struct pci_dev *, void *),
-			    void *userdata)
+struct pcie_recovery_dev {
+	struct list_head node;
+	struct pci_dev *dev;
+	bool is_walk_dev;
+	bool is_aspm_port;
+	bool pm_acquired;
+	bool slot_reset_skipped;
+	u32 reset_gen;
+	u32 link_gen;
+};
+
+static void pcie_recovery_free(struct list_head *devs)
 {
+	struct pcie_recovery_dev *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, devs, node) {
+		list_del(&entry->node);
+		pci_dev_put(entry->dev);
+		kfree(entry);
+	}
+}
+
+static int pcie_recovery_collect_bus_locked(struct pci_bus *bus,
+					    struct list_head *devs)
+{
+	struct pci_dev *pdev;
+
+	lockdep_assert_held(&pci_bus_sem);
+
+	list_for_each_entry(pdev, &bus->devices, bus_list) {
+		struct pcie_recovery_dev *entry;
+		int rc;
+
+		entry = kzalloc_obj(*entry, GFP_KERNEL);
+		if (!entry)
+			return -ENOMEM;
+
+		entry->dev = pci_dev_get(pdev);
+		entry->is_walk_dev = true;
+		entry->is_aspm_port = pci_is_pcie(pdev) &&
+				      pcie_downstream_port(pdev);
+		list_add_tail(&entry->node, devs);
+
+		if (pdev->subordinate) {
+			rc = pcie_recovery_collect_bus_locked(pdev->subordinate,
+							      devs);
+			if (rc)
+				return rc;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Collect a single ordered, reference-counted recovery hierarchy under
+ * pci_bus_sem and release pci_bus_sem before synchronous runtime PM,
+ * device_lock(), or driver callbacks run. This eliminates pci_bus_sem ->
+ * device_lock lock inversions and recursive pci_bus_sem reads while ensuring
+ * balanced runtime-PM references across the exact same device set.
+ */
+static int pcie_recovery_collect(struct pci_dev *bridge,
+				 struct list_head *devs)
+{
+	struct pcie_recovery_dev *entry;
+	int rc = 0;
+
+	if (!bridge)
+		return 0;
+
+	down_read(&pci_bus_sem);
+	if (bridge->subordinate) {
+		if (pci_is_pcie(bridge) && pcie_downstream_port(bridge)) {
+			entry = kzalloc_obj(*entry, GFP_KERNEL);
+			if (!entry) {
+				rc = -ENOMEM;
+				goto out_unlock;
+			}
+			entry->dev = pci_dev_get(bridge);
+			entry->is_aspm_port = true;
+			list_add_tail(&entry->node, devs);
+		}
+		rc = pcie_recovery_collect_bus_locked(bridge->subordinate,
+						      devs);
+	} else {
+		entry = kzalloc_obj(*entry, GFP_KERNEL);
+		if (!entry) {
+			rc = -ENOMEM;
+			goto out_unlock;
+		}
+		entry->dev = pci_dev_get(bridge);
+		entry->is_walk_dev = true;
+		entry->is_aspm_port = pci_is_pcie(bridge) &&
+				      pcie_downstream_port(bridge);
+		list_add_tail(&entry->node, devs);
+	}
+out_unlock:
+	up_read(&pci_bus_sem);
+
+	if (rc)
+		pcie_recovery_free(devs);
+	return rc;
+}
+
+static void pcie_recovery_walk_devs(struct list_head *devs,
+				    int (*cb)(struct pci_dev *, void *),
+				    void *userdata)
+{
+	struct pcie_recovery_dev *entry;
+
+	list_for_each_entry(entry, devs, node) {
+		if (entry->is_walk_dev)
+			cb(entry->dev, userdata);
+	}
+}
+
+static bool pcie_recovery_has_skipped_ancestor(struct pci_dev *dev,
+					       struct list_head *devs)
+{
+	struct pci_dev *parent;
+
+	for (parent = dev->bus ? dev->bus->self : NULL; parent;
+	     parent = parent->bus ? parent->bus->self : NULL) {
+		struct pcie_recovery_dev *entry;
+
+		list_for_each_entry(entry, devs, node) {
+			if (entry->dev == parent) {
+				if (entry->slot_reset_skipped)
+					return true;
+				break;
+			}
+		}
+	}
+	return false;
+}
+
+static void pcie_recovery_run_slot_reset(struct list_head *devs,
+					 enum pci_ers_result *status)
+{
+	struct pcie_recovery_dev *entry;
+
+	list_for_each_entry(entry, devs, node) {
+		pci_ers_result_t vote;
+
+		if (!entry->is_walk_dev)
+			continue;
+
+		if (entry->slot_reset_skipped ||
+		    pcie_recovery_has_skipped_ancestor(entry->dev, devs)) {
+			entry->slot_reset_skipped = true;
+			pci_dev_set_disconnected(entry->dev, NULL);
+			continue;
+		}
+
+		vote = report_slot_reset_dev(entry->dev, status);
+		if ((entry->dev->subordinate ||
+		     entry->dev->hdr_type == PCI_HEADER_TYPE_BRIDGE) &&
+		    vote == PCI_ERS_RESULT_DISCONNECT) {
+			entry->slot_reset_skipped = true;
+			pci_dev_set_disconnected(entry->dev, NULL);
+		}
+	}
+}
+
+static int pcie_recovery_mark_dev_failed(struct pci_dev *pdev, void *data)
+{
+	if (pci_is_pcie(pdev) && pcie_downstream_port(pdev))
+		pcie_aspm_recovery_mark_failed(pdev);
+	pci_dev_set_disconnected(pdev, NULL);
+	return 0;
+}
+
+/*
+ * Allocation-independent failure marking for -ENOMEM collection failure.
+ * Takes only pci_bus_sem + leaf aspm_l1ss_hw_lock; never acquires device_lock
+ * or invokes sleeping driver callbacks under pci_bus_sem.
+ */
+static void pcie_recovery_mark_hierarchy_failed(struct pci_dev *bridge)
+{
+	if (!bridge)
+		return;
+
+	if (pci_is_pcie(bridge) && pcie_downstream_port(bridge))
+		pcie_aspm_recovery_mark_failed(bridge);
 	if (bridge->subordinate)
-		pci_walk_bus(bridge->subordinate, cb, userdata);
+		pci_walk_bus(bridge->subordinate,
+			     pcie_recovery_mark_dev_failed, NULL);
 	else
-		cb(bridge, userdata);
+		pci_dev_set_disconnected(bridge, NULL);
+}
+
+static void pcie_recovery_finish(struct list_head *devs, bool recovered)
+{
+	struct pcie_recovery_dev *entry;
+
+	list_for_each_entry_reverse(entry, devs, node) {
+		if (entry->is_aspm_port)
+			pcie_aspm_recovery_end(entry->dev, recovered,
+					       entry->reset_gen,
+					       entry->link_gen);
+	}
+	list_for_each_entry_reverse(entry, devs, node) {
+		if (entry->pm_acquired)
+			pm_runtime_put(&entry->dev->dev);
+	}
+	pcie_recovery_free(devs);
 }
 
 pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
@@ -213,8 +391,11 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
 {
 	int type = pci_pcie_type(dev);
 	struct pci_dev *bridge;
+	struct pcie_recovery_dev *entry;
 	pci_ers_result_t status = PCI_ERS_RESULT_CAN_RECOVER;
 	struct pci_host_bridge *host = pci_find_host_bridge(dev->bus);
+	int pm_err = 0;
+	LIST_HEAD(devs);
 
 	/*
 	 * If the error was detected by a Root Port, Downstream Port, RCEC,
@@ -233,24 +414,66 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
 	else
 		bridge = pci_upstream_bridge(dev);
 
-	pci_walk_bridge(bridge, pci_pm_runtime_get_sync, NULL);
+	/*
+	 * Snapshot and pin the affected hierarchy once under pci_bus_sem,
+	 * then release pci_bus_sem before guarding ASPM, resuming runtime PM,
+	 * locking devices, or invoking driver callbacks.
+	 */
+	if (pcie_recovery_collect(bridge, &devs)) {
+		pcie_recovery_mark_hierarchy_failed(bridge);
+		status = PCI_ERS_RESULT_DISCONNECT;
+		goto failed;
+	}
+
+	/*
+	 * Guard ASPM/Clock PM across the entire error-recovery lifecycle,
+	 * including the initial runtime-PM resume walk, so deferred workers
+	 * cannot program or snapshot reset-default endpoints before
+	 * report_slot_reset() / report_resume() complete.
+	 */
+	list_for_each_entry(entry, &devs, node) {
+		if (entry->is_aspm_port)
+			pcie_aspm_recovery_begin(entry->dev, &entry->reset_gen,
+						 &entry->link_gen);
+	}
+
+	list_for_each_entry(entry, &devs, node) {
+		int ret;
+
+		if (!entry->is_walk_dev)
+			continue;
+		ret = pm_runtime_get_sync(&entry->dev->dev);
+		entry->pm_acquired = true;
+		if (ret < 0) {
+			pm_err = ret;
+			break;
+		}
+	}
+	if (pm_err) {
+		pci_err(bridge,
+			"failed to runtime-resume hierarchy for error recovery (%d)\n",
+			pm_err);
+		status = PCI_ERS_RESULT_DISCONNECT;
+		goto failed;
+	}
 
 	pci_dbg(bridge, "broadcast error_detected message\n");
 	if (state == pci_channel_io_frozen)
-		pci_walk_bridge(bridge, report_frozen_detected, &status);
+		pcie_recovery_walk_devs(&devs, report_frozen_detected, &status);
 	else
-		pci_walk_bridge(bridge, report_normal_detected, &status);
+		pcie_recovery_walk_devs(&devs, report_normal_detected, &status);
 
 	if (status == PCI_ERS_RESULT_CAN_RECOVER) {
 		status = PCI_ERS_RESULT_RECOVERED;
 		pci_dbg(bridge, "broadcast mmio_enabled message\n");
-		pci_walk_bridge(bridge, report_mmio_enabled, &status);
+		pcie_recovery_walk_devs(&devs, report_mmio_enabled, &status);
 	}
 
 	if (status == PCI_ERS_RESULT_NEED_RESET ||
 	    state == pci_channel_io_frozen) {
 		if (reset_subordinates(bridge) != PCI_ERS_RESULT_RECOVERED) {
 			pci_warn(bridge, "subordinate device reset failed\n");
+			status = PCI_ERS_RESULT_DISCONNECT;
 			goto failed;
 		}
 	}
@@ -258,14 +481,14 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
 	if (status == PCI_ERS_RESULT_NEED_RESET) {
 		status = PCI_ERS_RESULT_RECOVERED;
 		pci_dbg(bridge, "broadcast slot_reset message\n");
-		pci_walk_bridge(bridge, report_slot_reset, &status);
+		pcie_recovery_run_slot_reset(&devs, &status);
 	}
 
 	if (status != PCI_ERS_RESULT_RECOVERED)
 		goto failed;
 
 	pci_dbg(bridge, "broadcast resume message\n");
-	pci_walk_bridge(bridge, report_resume, &status);
+	pcie_recovery_walk_devs(&devs, report_resume, &status);
 
 	/*
 	 * If we have native control of AER, clear error status in the device
@@ -278,15 +501,17 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
 		pci_aer_clear_nonfatal_status(dev);
 	}
 
-	pci_walk_bridge(bridge, pci_pm_runtime_put, NULL);
+	pcie_recovery_finish(&devs, true);
 
 	pci_info(bridge, "device recovery successful\n");
 	return status;
 
 failed:
-	pci_walk_bridge(bridge, pci_pm_runtime_put, NULL);
+	if (status == PCI_ERS_RESULT_RECOVERED)
+		status = PCI_ERS_RESULT_DISCONNECT;
+	pcie_recovery_walk_devs(&devs, report_perm_failure_detected, NULL);
 
-	pci_walk_bridge(bridge, report_perm_failure_detected, NULL);
+	pcie_recovery_finish(&devs, false);
 
 	pci_info(bridge, "device recovery failed\n");
 

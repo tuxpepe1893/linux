@@ -46,7 +46,8 @@ its port, and removing the port waits for the thread (free_irq()), so the
 quiesce must let it finish before it takes the lock, and must not wait for it
 inside pci_walk_bus(), whose bus lock the thread's removals need. The same
 holds for the deep-sleep removal, apple_pcie_tunnel_remove_orderly(), and for
-the host's own removal, apple_pcie_remove().
+the host's own removal, apple_pcie_remove(). The latter must also close and
+drain pending L1SS work before taking the rescan lock that the worker needs.
 
 --old-ref REV compiles the functions from REV and expects failure
 (dea0e6bc0f89: the callbacks take pcie_tunnel_lock, held across PCI probe, the
@@ -315,7 +316,7 @@ struct kobject { int unused; };
 struct device { struct kobject kobj; bool registered; };
 static bool device_is_registered(struct device *dev) { return dev->registered; }
 struct platform_device { struct device dev; };
-struct work_struct { int unused; };
+struct work_struct { bool pending; };
 struct delayed_work { struct work_struct work; bool pending; unsigned long delay; };
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
 struct typec_thunderbolt_switch_dev { int ready, revalidate; };
@@ -400,11 +401,17 @@ static bool cancel_delayed_work(struct delayed_work *dw)
 	return was;
 }
 
+static void check_l1ss_drain(const void *work);
+
 static bool cancel_delayed_work_sync(struct delayed_work *dw)
 {
 	might_sleep();
-	/* The work takes pcie_tunnel_lock: draining it under that lock never ends. */
-	CHECK(!cur->pcie_tunnel_lock.m.held);
+	if (dw == &cur->pcie_tunnel_work) {
+		/* The work takes pcie_tunnel_lock: draining it under that lock never ends. */
+		CHECK(!cur->pcie_tunnel_lock.m.held);
+	} else {
+		check_l1ss_drain(dw);
+	}
 	return cancel_delayed_work(dw);
 }
 
@@ -505,8 +512,8 @@ struct apple_pcie {
 	const struct apple_pcie_hw *hw;
 	bool bus_stopped;
 	struct list_head ports;
-	bool hib_l1ss_closing;
-	int hib_l1ss_work;
+	bool hib_l1ss_closing, hib_l1ss_drained;
+	HIB_WORK_TYPE hib_l1ss_work;
 };
 struct pci_host_bridge { struct pci_bus *bus; struct apple_pcie priv; };
 typedef int (*apple_pcie_dart_fn)(struct device *);
@@ -654,8 +661,32 @@ static void apple_pcie_quiesce_sleep(struct apple_pcie *pcie, bool unregister_pm
 	CHECK(unregister_pm && !rescan_lock.m.held);
 }
 
-static void cancel_work_sync(int *work) { }
-static void apple_pcie_hib_free_l1ss(struct apple_pcie *pcie) { CHECK(rescan_lock.m.held); }
+static void check_l1ss_drain(const void *work)
+{
+	struct apple_pcie *pcie = pci_host_bridge_priv(drvdata);
+
+	CHECK(work == &pcie->hib_l1ss_work && pcie->hib_l1ss_closing);
+	/* apple_pcie_hib_l1ss_work_fn() takes pci_rescan_remove_lock. */
+	CHECK(!rescan_lock.m.held);
+	pcie->hib_l1ss_drained = true;
+}
+
+/* Earlier revisions scheduled L1SS restoration as immediate work. */
+static bool cancel_work_sync(struct work_struct *work)
+{
+	bool was = work->pending;
+
+	might_sleep();
+	check_l1ss_drain(work);
+	work->pending = false;
+	return was;
+}
+
+static void apple_pcie_hib_free_l1ss(struct apple_pcie *pcie)
+{
+	CHECK(rescan_lock.m.held);
+	CHECK(pcie->hib_l1ss_drained && !pcie->hib_l1ss_work.pending);
+}
 
 static void stop_subtree(struct pci_dev *pdev)
 {
@@ -1409,7 +1440,9 @@ static void case_remove_settles_hotplug(void)
 {
 	setup();
 	build_hierarchy();
+	bridge.priv.hib_l1ss_work.pending = true;
 	apple_pcie_remove(&host_pdev);
+	CHECK(bridge.priv.hib_l1ss_drained && !bridge.priv.hib_l1ss_work.pending);
 	CHECK(ist_removals == 1 && removals == 5 && ds2.disconnected);
 	CHECK(!rescan_lock.m.held && !bus_sem_read);
 }
@@ -1527,7 +1560,9 @@ def build(ref, mutation):
              if begin_void else '#define BEGIN_CALL(nhi, sw) apple_nhi_pci_tunnel_disapprove_begin(nhi, sw)\n')
     orderly_trylock = ('#define HAS_ORDERLY_TRYLOCK 1\n'
                        if 'bool trylock' in funcs['apple_pcie_tunnel_remove_orderly'] else '')
-    return (PREFIX + defines + '\n' + acio + PCI_PREFIX + pcie + SWITCH_PREFIX + switch + '\n'
+    work_type = re.search(r'(struct (?:delayed_work|work_struct))\s+hib_l1ss_work;', pci).group(1)
+    pci_prefix = PCI_PREFIX.replace('HIB_WORK_TYPE', work_type)
+    return (PREFIX + defines + '\n' + acio + pci_prefix + pcie + SWITCH_PREFIX + switch + '\n'
             + begin + orderly_trylock + MAIN)
 
 

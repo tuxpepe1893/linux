@@ -374,6 +374,7 @@ struct pci_dev {
 	u8		hdr_type;	/* PCI header type (`multi' flag masked out) */
 #ifdef CONFIG_PCIEAER
 	u16		aer_cap;	/* AER capability offset */
+	unsigned int	aer_save_required:1; /* AER save buffer required */
 	struct aer_info	*aer_info;	/* AER info for this device */
 #endif
 #ifdef CONFIG_PCIEPORTBUS
@@ -438,9 +439,42 @@ struct pci_dev {
 	unsigned int	d3cold_delay;	/* D3cold->D0 transition time in ms */
 
 	u16		l1ss;		/* L1SS Capability pointer */
+	u8		saved_state_valid;	/* Coherent saved config state exists */
+	u8		lnkctl_saved;		/* Saved PCI_EXP_LNKCTL is valid */
+	u8		devctl2_saved;		/* Saved PCI_EXP_DEVCTL2 is valid */
+	u8		devctl2_restored;	/* PCI_EXP_DEVCTL2 restore succeeded */
+	u8		ltr_saved;		/* Saved LTR max-latency is valid */
+	u8		ltr_restored;		/* LTR max-latency restore succeeded */
+	u8		ltr_lat_restore_pending; /* Trusted LTR latency awaits restore */
+	u8		ltr_devctl2_restore_pending; /* Saved DEVCTL2 LTR_EN awaits restore */
+	u8		ltr_restore_failed;	/* This device's LTR/DEVCTL2 restore failed */
+	u8		l1ss_timing_saved;	/* Saved L1SS CTL1/CTL2 is valid */
+	u8		l1ss_restore_failed;	/* Last DEVCTL2/LTR/L1SS restore failed */
+	u8		l1ss_timing_failed;	/* Saved L1SS timing restore incomplete */
+	u8		l1ss_unmanaged_restore_pending; /* Unmanaged multifunction L1SS restore */
+	u8		l1ss_recovery_failed;	/* Error recovery failed; skip ASPM resync */
+	u8		l1ss_driver_failed;	/* Driver reset failed; skip ASPM resync */
+	u8		aspm_unmanaged_saved_aspmc; /* Cached pre-disable ASPMC (bit 7 = valid) */
+	u8		l1ss_reset_deferred;	/* ASPM update deferred during reset */
+	u8		pm_save_retry_count;	/* Consecutive transient runtime save retries */
+	u8		pm_resume_failed;	/* System PM early/noirq resume failed */
+	u8		pm_required_cmd_valid;	/* Pre-suspend active PCI_COMMAND mask valid */
+	u8		reset_sec_wait_valid;	/* Pre-pinned secondary bus wait active */
+	u16		pm_required_cmd;	/* Active IO/MEM decode bits before suspend */
+	unsigned int	l1ss_reset_count;	/* Active link/function resets */
+	u32		l1ss_reset_gen;		/* Monotonic reset begin/end counter */
+	u32		l1ss_link_gen;		/* Monotonic link replacement counter */
+	u32		l1ss_recovery_fail_gen;	/* Generation of latest recovery failure */
+	u32		l1ss_driver_fail_gen;	/* Link gen of driver-originated failure */
+	u32		aspm_unmanaged_cache_gen; /* Generation scoping unmanaged ASPMC cache */
+	struct pci_dev	*l1ss_canon_child;	/* Canonical fn 0 for l1ss_link_gen */
+	struct pci_dev	*reset_sec_child;	/* Pre-pinned child for locked bus wait */
+	int		reset_sec_delay;	/* Precomputed secondary d3cold delay */
+	atomic_t	l1ss_wake_gen;		/* Per-device D0/reset wake generation */
+	struct delayed_work	aspm_pm_work;	/* Deferred D0 ASPM/L1SS recheck */
+	u8			aspm_retry_count; /* Bounded D0 retry counter */
 #ifdef CONFIG_PCIEASPM
 	struct pcie_link_state	*link_state;	/* ASPM link state */
-	struct work_struct	aspm_pm_work;	/* Deferred D0 ASPM recheck */
 	u8			aspm_pcipm_deferred; /* PCI-PM L1SS awaiting D0 */
 	u8			aspm_l1ss_resync; /* Hardware L1SS changed in atomic restore */
 	unsigned int	aspm_l0s_support:1;	/* ASPM L0s support */
@@ -535,6 +569,7 @@ struct pci_dev {
 	unsigned int	ptm_root:1;
 	unsigned int	ptm_responder:1;
 	unsigned int	ptm_requester:1;
+	unsigned int	ptm_save_required:1;
 	atomic_t	ptm_enable_cnt;
 	u8		ptm_granularity;
 #endif
@@ -546,6 +581,8 @@ struct pci_dev {
 #ifdef CONFIG_PCIE_DPC
 	u16		dpc_cap;
 	unsigned int	dpc_rp_extensions:1;
+	u8		dpc_save_required;
+	u8		dpc_saved;
 	u8		dpc_rp_log_size;
 #endif
 	struct pcie_bwctrl_data		*link_bwctrl;
@@ -743,6 +780,7 @@ struct pci_bus {
 	struct pci_bus	*parent;	/* Parent bus this bridge is on */
 	struct list_head children;	/* List of child buses */
 	struct list_head devices;	/* List of devices on this bus */
+	u32		topology_gen;	/* Device changes on or below this bus */
 	struct pci_dev	*self;		/* Bridge device as seen by parent */
 	struct list_head slots;		/* List of slots on this bus;
 					   protected by pci_slot_mutex */
@@ -2018,6 +2056,23 @@ int pcie_aspm_l1ss_sleep_end(struct pci_dev *pdev, struct pci_dev *child,
 			     void *data);
 int pcie_aspm_l1ss_hw_exec(struct pci_dev *child, bool save_state,
 			   int (*fn)(void *data), void *data);
+bool pci_l1ss_ltr_ready(struct pci_dev *parent, struct pci_dev *pdev);
+void pcie_aspm_reset_begin(struct pci_dev *pdev);
+void pcie_aspm_reset_end(struct pci_dev *pdev);
+void pcie_aspm_recovery_mark_failed(struct pci_dev *pdev);
+void pcie_aspm_driver_mark_failed(struct pci_dev *pdev);
+void pcie_aspm_driver_clear_failed(struct pci_dev *pdev);
+#ifdef CONFIG_PM
+int pci_pm_classify_save_error(struct pci_dev *pci_dev, int error,
+			       bool rollback_ok, bool operational_d0);
+#else
+static inline int pci_pm_classify_save_error(struct pci_dev *pci_dev,
+					     int error, bool rollback_ok,
+					     bool operational_d0)
+{
+	return error;
+}
+#endif
 
 #ifdef CONFIG_HOTPLUG_PCI
 void pci_hp_ignore_link_change(struct pci_dev *pdev);

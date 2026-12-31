@@ -22,29 +22,29 @@
 #include <linux/slab.h>
 #include "pci.h"
 
-static void pci_std_update_resource(struct pci_dev *dev, int resno)
+static int pci_std_update_resource_checked(struct pci_dev *dev, int resno)
 {
 	struct pci_bus_region region;
 	bool disable;
-	u16 cmd;
-	u32 new, check, mask;
-	int reg;
+	u16 cmd = 0;
+	u32 new, check = 0, mask;
+	int reg, ret = 0, r;
 	struct resource *res = pci_resource_n(dev, resno);
 	const char *res_name = pci_resource_name(dev, resno);
 
 	/* Per SR-IOV spec 3.4.1.11, VF BARs are RO zero */
 	if (dev->is_virtfn)
-		return;
+		return 0;
 
 	/*
 	 * Ignore resources for unimplemented BARs and unused resource slots
 	 * for 64 bit BARs.
 	 */
 	if (!res->flags)
-		return;
+		return 0;
 
 	if (res->flags & IORESOURCE_UNSET)
-		return;
+		return 0;
 
 	/*
 	 * Ignore non-moveable resources.  This might be legacy resources for
@@ -52,7 +52,7 @@ static void pci_std_update_resource(struct pci_dev *dev, int resno)
 	 * system resource we shouldn't move around.
 	 */
 	if (res->flags & IORESOURCE_PCI_FIXED)
-		return;
+		return 0;
 
 	pcibios_resource_to_bus(dev->bus, &region, res);
 	new = region.start;
@@ -81,13 +81,14 @@ static void pci_std_update_resource(struct pci_dev *dev, int resno)
 		 */
 		if (!(res->flags & IORESOURCE_ROM_ENABLE) &&
 		    !dev->rom_bar_overlap)
-			return;
+			return 0;
 
 		reg = dev->rom_base_reg;
 		if (res->flags & IORESOURCE_ROM_ENABLE)
 			new |= PCI_ROM_ADDRESS_ENABLE;
-	} else
-		return;
+	} else {
+		return 0;
+	}
 
 	/*
 	 * We can't update a 64-bit BAR atomically, so when possible,
@@ -96,41 +97,129 @@ static void pci_std_update_resource(struct pci_dev *dev, int resno)
 	 */
 	disable = (res->flags & IORESOURCE_MEM_64) && !dev->mmio_always_on;
 	if (disable) {
-		pci_read_config_word(dev, PCI_COMMAND, &cmd);
-		pci_write_config_word(dev, PCI_COMMAND,
-				      cmd & ~PCI_COMMAND_MEMORY);
+		r = pcibios_err_to_errno(
+			pci_read_config_word(dev, PCI_COMMAND, &cmd));
+		if (r || PCI_POSSIBLE_ERROR(cmd))
+			return r ?: -EIO;
+		r = pcibios_err_to_errno(
+			pci_write_config_word(dev, PCI_COMMAND,
+					      cmd & ~PCI_COMMAND_MEMORY));
+		if (r)
+			return r;
 	}
 
-	pci_write_config_dword(dev, reg, new);
-	dev->saved_config_space[reg / 4] = new;
-	pci_read_config_dword(dev, reg, &check);
-
-	if ((new ^ check) & mask) {
-		pci_err(dev, "%s: error updating (%#010x != %#010x)\n",
-			res_name, new, check);
+	r = pcibios_err_to_errno(pci_write_config_dword(dev, reg, new));
+	if (r) {
+		ret = r;
+	} else {
+		dev->saved_config_space[reg / 4] = new;
+		r = pcibios_err_to_errno(pci_read_config_dword(dev, reg, &check));
+		if (r || PCI_POSSIBLE_ERROR(check) || ((new ^ check) & mask)) {
+			pci_err(dev, "%s: error updating (%#010x != %#010x)\n",
+				res_name, new, check);
+			ret = r ?: -EIO;
+		}
 	}
 
 	if (res->flags & IORESOURCE_MEM_64) {
 		new = region.start >> 16 >> 16;
-		pci_write_config_dword(dev, reg + 4, new);
-		dev->saved_config_space[(reg + 4) / 4] = new;
-		pci_read_config_dword(dev, reg + 4, &check);
-		if (check != new) {
-			pci_err(dev, "%s: error updating (high %#010x != %#010x)\n",
-				res_name, new, check);
+		r = pcibios_err_to_errno(
+			pci_write_config_dword(dev, reg + 4, new));
+		if (r) {
+			if (!ret)
+				ret = r;
+		} else {
+			dev->saved_config_space[(reg + 4) / 4] = new;
+			r = pcibios_err_to_errno(
+				pci_read_config_dword(dev, reg + 4, &check));
+			if (r || check != new) {
+				pci_err(dev,
+					"%s: error updating (high %#010x != %#010x)\n",
+					res_name, new, check);
+				if (!ret)
+					ret = r ?: -EIO;
+			}
 		}
 	}
 
-	if (disable)
-		pci_write_config_word(dev, PCI_COMMAND, cmd);
+	if (disable) {
+		r = pcibios_err_to_errno(
+			pci_write_config_word(dev, PCI_COMMAND, cmd));
+		if (r && !ret)
+			ret = r;
+	}
+
+	return ret;
+}
+
+int pci_update_resource_checked(struct pci_dev *dev, int resno)
+{
+	if (resno <= PCI_ROM_RESOURCE)
+		return pci_std_update_resource_checked(dev, resno);
+	if (pci_resource_is_iov(resno))
+		pci_iov_update_resource(dev, resno);
+	return 0;
 }
 
 void pci_update_resource(struct pci_dev *dev, int resno)
 {
-	if (resno <= PCI_ROM_RESOURCE)
-		pci_std_update_resource(dev, resno);
-	else if (pci_resource_is_iov(resno))
-		pci_iov_update_resource(dev, resno);
+	pci_update_resource_checked(dev, resno);
+}
+
+int pci_verify_bars(struct pci_dev *dev)
+{
+	int resno;
+
+	if (dev->is_virtfn)
+		return 0;
+
+	for (resno = 0; resno < PCI_BRIDGE_RESOURCES; resno++) {
+		struct resource *res = pci_resource_n(dev, resno);
+		struct pci_bus_region region;
+		u32 expected, check = 0, mask;
+		int reg, r;
+
+		if (!res->flags || (res->flags & IORESOURCE_UNSET) ||
+		    (res->flags & IORESOURCE_PCI_FIXED))
+			continue;
+
+		pcibios_resource_to_bus(dev->bus, &region, res);
+		expected = region.start;
+
+		if (res->flags & IORESOURCE_IO) {
+			mask = (u32)PCI_BASE_ADDRESS_IO_MASK;
+			expected |= res->flags & ~PCI_BASE_ADDRESS_IO_MASK;
+		} else if (resno == PCI_ROM_RESOURCE) {
+			if (!(res->flags & IORESOURCE_ROM_ENABLE) &&
+			    !dev->rom_bar_overlap)
+				continue;
+			mask = PCI_ROM_ADDRESS_MASK;
+			if (res->flags & IORESOURCE_ROM_ENABLE)
+				expected |= PCI_ROM_ADDRESS_ENABLE;
+		} else {
+			mask = (u32)PCI_BASE_ADDRESS_MEM_MASK;
+			expected |= res->flags & ~PCI_BASE_ADDRESS_MEM_MASK;
+		}
+
+		reg = (resno < PCI_ROM_RESOURCE) ?
+			PCI_BASE_ADDRESS_0 + 4 * resno : dev->rom_base_reg;
+
+		r = pcibios_err_to_errno(
+			pci_read_config_dword(dev, reg, &check));
+		if (r || PCI_POSSIBLE_ERROR(check) ||
+		    ((expected ^ check) & mask))
+			return r ?: -EIO;
+
+		if (res->flags & IORESOURCE_MEM_64) {
+			expected = region.start >> 16 >> 16;
+			r = pcibios_err_to_errno(
+				pci_read_config_dword(dev, reg + 4, &check));
+			if (r || check != expected)
+				return r ?: -EIO;
+		}
+	}
+
+	return 0;
 }
 
 int pci_claim_resource(struct pci_dev *dev, int resource)
