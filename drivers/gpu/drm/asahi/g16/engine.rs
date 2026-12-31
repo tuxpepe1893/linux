@@ -1417,43 +1417,50 @@ impl Firmware {
                 complete(done, &job, Err(ECANCELED));
                 continue;
             }
-            // A VM whose render pass slots were all quarantined cannot render again: cancel its
-            // queue immediately instead of spinning on EAGAIN and stalling unrelated compute.
-            // One left without a physical PB allocator slot it can take (its alternate slot
+            // A VM whose render pass slots capable of holding this command's geometry were all
+            // quarantined or permanently stranded cannot run this render: reject an impossible
+            // geometry with E2BIG, and cancel permanently exhausted compatible slots immediately
+            // instead of spinning on EAGAIN until the GPU-wide publication deadline fires.
+            // A VM left without a physical PB allocator slot it can take (its alternate slot
             // quarantined, its active slot not yet displaced) first gets a recovery slot, also
             // for a render accepted before the quarantine; it is cancelled if none can be added.
-            if class_error.is_none()
-                && matches!(command(&job, job.progress.sent()), Some(Command::Render(_)))
-            {
-                let passes_gone = job
-                    .resources
-                    .render_passes()
-                    .is_ok_and(|n| self.slots.render_exhausted_within(n));
-                let pb_stranded = !passes_gone
-                    && job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
-                        self.pools.exhausted_for_mask_mode(
-                            &job.vm,
-                            mask,
-                            home,
-                            job.resources.render_scs(),
-                        )
-                    });
-                if pb_stranded {
-                    match job.resources.pb_stranded(&job.vm) {
-                        Ok(true) => continue,
-                        Ok(false) => {
-                            self.engine.handoff_avoid_pipes = 0;
-                            self.engine.handoff_avoid_pairs = 0;
-                            break;
-                        }
-                        Err(_) => {}
+            if class_error.is_none() {
+                if let Some(Command::Render(r)) = command(&job, job.progress.sent()) {
+                    let compatible = self.render_compatible_mask(&job, r);
+                    if matches!(compatible, Ok(0)) {
+                        self.engine.unpend(&job);
+                        let _ = job.mark_terminal_retired();
+                        complete(done, &job, Err(E2BIG));
+                        continue;
                     }
-                }
-                if passes_gone || pb_stranded {
-                    self.engine.unpend(&job);
-                    let _ = job.mark_terminal_retired();
-                    complete(done, &job, Err(ECANCELED));
-                    continue;
+                    let passes_gone =
+                        compatible.is_ok_and(|mask| self.slots.render_exhausted_in_mask(mask));
+                    let pb_stranded = !passes_gone
+                        && job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
+                            self.pools.exhausted_for_mask_mode(
+                                &job.vm,
+                                mask,
+                                home,
+                                job.resources.render_scs(),
+                            )
+                        });
+                    if pb_stranded {
+                        match job.resources.pb_stranded(&job.vm) {
+                            Ok(true) => continue,
+                            Ok(false) => {
+                                self.engine.handoff_avoid_pipes = 0;
+                                self.engine.handoff_avoid_pairs = 0;
+                                break;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if passes_gone || pb_stranded {
+                        self.engine.unpend(&job);
+                        let _ = job.mark_terminal_retired();
+                        complete(done, &job, Err(ECANCELED));
+                        continue;
+                    }
                 }
             }
             if let Some((class, error)) = class_error {
@@ -1700,6 +1707,9 @@ impl Firmware {
                     || (is_compute && f.renders != 0 && self.render_compute_conflict(f, job))
             })
             || (is_render && !self.render_can_pipeline(job))
+            || matches!(cmd, Some(Command::Render(r)) if self
+                .render_compatible_mask(job, r)
+                .is_ok_and(|mask| mask == 0 || self.slots.render_exhausted_in_mask(mask)))
     }
 
     /// Whether `job`'s render can reuse a warm PB/UMA allocator slot of its VM behind active
@@ -1732,6 +1742,9 @@ impl Firmware {
                     .flights
                     .iter()
                     .any(|f| f.doomed || f.recovery_suspect)
+                || matches!(render, Some(Command::Render(r)) if self
+                    .render_compatible_mask(job, r)
+                    .is_ok_and(|mask| mask == 0 || self.slots.render_exhausted_in_mask(mask)))
             {
                 HoldCause::DrainFailed
             } else if self.engine.flights.iter().any(|f| f.initbm) {
@@ -1770,6 +1783,13 @@ impl Firmware {
         }
     }
 
+    /// Bitmask of backed render pass slots whose TPC and tilemap capacities satisfy `r`.
+    fn render_compatible_mask(&self, job: &Job, r: &RenderCommand) -> Result<u64> {
+        let geometry =
+            Geometry::new_for(&r.cmd, 0, self.cfg.num_clusters, self.cfg.gpu_generation);
+        job.resources.render_compatible_mask(&geometry)
+    }
+
     /// Whether `job` is ready to run without an engine drain but currently blocked solely on
     /// flight-depth or pass/compute-slot headroom (not on InitBM/recovery drain, external sync
     /// dependencies, or CPU timestamp-publish waits).
@@ -1797,16 +1817,15 @@ impl Firmware {
                             .compute_slot_mask()
                             .is_ok_and(|mask| !self.has_compute_pipe_for_vm(&job.vm, mask, scs)))
             }
-            Some(Command::Render(_)) => {
+            Some(Command::Render(r)) => {
                 let render_count: usize = e.flights.iter().map(|f| f.renders as usize).sum();
                 render_count > 0
                     && !self.slots.render_exhausted()
                     && !self.pools.exhausted()
                     && (render_count >= params::render_flights()
-                        || job
-                            .resources
-                            .render_passes()
-                            .is_ok_and(|passes| !self.slots.pass_available(passes)))
+                        || self.render_compatible_mask(job, r).is_ok_and(|mask| {
+                            mask != 0 && !self.slots.pass_available_in_mask(mask)
+                        }))
             }
             None => false,
         }
@@ -1939,10 +1958,9 @@ impl Firmware {
                     && !self.pools.exhausted()
                     && super::recovery::logic::next_ordinal(e.draw).is_some()
                     && self.render_can_pipeline(job)
-                    && job
-                        .resources
-                        .render_passes()
-                        .is_ok_and(|passes| self.slots.pass_available(passes))
+                    && self
+                        .render_compatible_mask(job, r)
+                        .is_ok_and(|mask| mask != 0 && self.slots.pass_available_in_mask(mask))
             }
             None => false,
         }
@@ -3512,20 +3530,12 @@ impl Firmware {
             Command::Render(r) => {
                 let geometry =
                     Geometry::new_for(&r.cmd, 0, self.cfg.num_clusters, self.cfg.gpu_generation);
-                let n = job.resources.render_passes()?;
-                if (0..n).all(|k| {
-                    job.resources
-                        .render_pass_tpc_tilemap(k)
-                        .is_err_and(|_| true)
-                        || job.resources
-                            .render_pass_tpc_tilemap(k)
-                            .is_ok_and(|(tpc, tilemap)| {
-                                geometry
-                                    .validate_capacity(tpc.size as u64, tilemap.size as u64)
-                                    .is_err()
-                            })
-                }) {
+                let compatible = job.resources.render_compatible_mask(&geometry)?;
+                if compatible == 0 {
                     return Err(E2BIG);
+                }
+                if self.slots.render_exhausted_in_mask(compatible) {
+                    return Err(ECANCELED);
                 }
                 let Some(k) =
                     self.slots

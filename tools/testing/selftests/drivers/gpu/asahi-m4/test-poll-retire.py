@@ -424,6 +424,9 @@ impl Firmware {
     fn service_idle_hold(&mut self, _now: u64) -> Result {
         Ok(())
     }
+    fn devctl_doorbell_pending(&self) -> bool {
+        false
+    }
     fn drain_rings(&mut self) -> Result {
         Ok(())
     }

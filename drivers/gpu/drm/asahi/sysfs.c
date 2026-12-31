@@ -408,12 +408,15 @@ int asahi_sysfs_register(struct device *dev, const void *snapshot,
 EXPORT_SYMBOL_GPL(asahi_sysfs_register);
 
 /*
- * G16/G17: GPU idle power-off delay (ms, 2-1000). The firmware powers the GPU cores off after
- * 2 ms idle and reads its own delay only at boot; above 2 the driver holds the cores powered
- * until the GPU has been idle this long (power::IDLE_HOLD_MS). Each wake-up costs about 1 ms,
- * so userspace may lengthen it on AC power or pin it to 2 ms on battery.
+ * G16/G17: GPU idle power-off delay (ms, 2-1000, or "auto" to clear an explicit
+ * override and restore the DT/boot default). The firmware powers the GPU cores
+ * off after 2 ms idle and reads its own delay only at boot; above 2 the driver
+ * holds the cores powered until the GPU has been idle this long (power::IDLE_HOLD_MS).
+ * Each wake-up costs about 1 ms, so userspace may lengthen it on AC power, pin it
+ * to 2 ms on battery, or write "auto" to restore adaptive host-hold behavior.
  */
 static u32 *asahi_idle_word;
+static u32 asahi_idle_default;
 
 static ssize_t idle_off_delay_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -425,6 +428,10 @@ static ssize_t idle_off_delay_ms_store(struct device *dev, struct device_attribu
 {
 	u32 ms;
 
+	if (sysfs_streq(buf, "auto")) {
+		WRITE_ONCE(*asahi_idle_word, asahi_idle_default & ASAHI_IDLE_MS_MASK);
+		return count;
+	}
 	if (kstrtou32(buf, 0, &ms) || ms < 2 || ms > 1000)
 		return -EINVAL;
 	WRITE_ONCE(*asahi_idle_word, ms | ASAHI_IDLE_USER_OVERRIDE_BIT);
@@ -433,6 +440,17 @@ static ssize_t idle_off_delay_ms_store(struct device *dev, struct device_attribu
 
 static DEVICE_ATTR_RW(idle_off_delay_ms);
 
+static ssize_t idle_off_delay_mode_show(struct device *dev, struct device_attribute *attr,
+					char *buf)
+{
+	u32 val = READ_ONCE(*asahi_idle_word);
+
+	return sysfs_emit(buf, "%s\n",
+			  (val & ASAHI_IDLE_USER_OVERRIDE_BIT) ? "manual" : "auto");
+}
+
+static DEVICE_ATTR_RO(idle_off_delay_mode);
+
 int asahi_sysfs_register_idle(struct device *dev, u32 *word)
 {
 	int ret;
@@ -440,10 +458,18 @@ int asahi_sysfs_register_idle(struct device *dev, u32 *word)
 	if (!dev || !word)
 		return -ENODEV;
 	asahi_idle_word = word;
-	WRITE_ONCE(*word, READ_ONCE(*word) & ASAHI_IDLE_MS_MASK);
+	asahi_idle_default = READ_ONCE(*word) & ASAHI_IDLE_MS_MASK;
+	WRITE_ONCE(*word, asahi_idle_default);
 	ret = device_create_file(dev, &dev_attr_idle_off_delay_ms);
-	if (ret)
+	if (ret) {
 		asahi_idle_word = NULL;
+		return ret;
+	}
+	ret = device_create_file(dev, &dev_attr_idle_off_delay_mode);
+	if (ret) {
+		device_remove_file(dev, &dev_attr_idle_off_delay_ms);
+		asahi_idle_word = NULL;
+	}
 	return ret;
 }
 EXPORT_SYMBOL_GPL(asahi_sysfs_register_idle);
@@ -463,6 +489,7 @@ void asahi_sysfs_unregister(struct device *dev, void *handle)
 	device_remove_file(dev, &stats->memory_attr);
 	device_remove_file(dev, &stats->attr);
 	if (asahi_idle_word) {
+		device_remove_file(dev, &dev_attr_idle_off_delay_mode);
 		device_remove_file(dev, &dev_attr_idle_off_delay_ms);
 		WRITE_ONCE(*asahi_idle_word, READ_ONCE(*asahi_idle_word) & ASAHI_IDLE_MS_MASK);
 		asahi_idle_word = NULL;

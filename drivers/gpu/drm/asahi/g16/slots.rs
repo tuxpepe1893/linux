@@ -1474,8 +1474,14 @@ impl Slots {
         self.render.lifetime.exhausted()
     }
     /// Whether none of the first `n` render pass slots (a VM's own) can ever be claimed again.
+    #[allow(dead_code)]
     pub(crate) fn render_exhausted_within(&self, n: usize) -> bool {
         self.render.lifetime.exhausted_within(n)
+    }
+    /// Whether none of the render pass slots in `mask` (bit `k` -> slot `k`) can ever be
+    /// claimed again.
+    pub(crate) fn render_exhausted_in_mask(&self, mask: u64) -> bool {
+        self.render.lifetime.exhausted_in_mask(mask)
     }
     /// Whether any base compute unit (`0..BASE_COMPUTE_UNITS`) is permanently quarantined.
     pub(crate) fn base_compute_quarantined(&self) -> bool {
@@ -1542,16 +1548,20 @@ impl Slots {
         };
         self.compute_available_in_mask_for_pipe(mask, pipe)
     }
-    /// Whether one of the first `n` render pass slots can be claimed now.
-    #[allow(dead_code)]
-    pub(crate) fn pass_available(&self, n: usize) -> bool {
+    /// Whether any render pass slot in `mask` (bit `k` -> slot `k`) can be claimed now.
+    pub(crate) fn pass_available_in_mask(&self, mask: u64) -> bool {
         if !self.render.lifetime.admits(self.pass_busy) {
             return false;
         }
         let mut saw_scrubbing = false;
-        let limit = n.min(sizes::RENDER_SLOTS);
-        for k in 0..limit {
-            if self.pass_busy & (1 << k) == 0 && self.render.lifetime.available(k) {
+        let mut rem = mask;
+        while rem != 0 {
+            let k = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if k < sizes::RENDER_SLOTS
+                && self.pass_busy & (1u64 << k) == 0
+                && self.render.lifetime.available(k)
+            {
                 if !self.scrub.is_scrubbing(k) {
                     return true;
                 }
@@ -1560,8 +1570,12 @@ impl Slots {
         }
         if saw_scrubbing {
             self.scrub.waiter.store(true, Ordering::SeqCst);
-            for k in 0..limit {
-                if self.pass_busy & (1 << k) == 0
+            let mut rem = mask;
+            while rem != 0 {
+                let k = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                if k < sizes::RENDER_SLOTS
+                    && self.pass_busy & (1u64 << k) == 0
                     && self.render.lifetime.available(k)
                     && !self.scrub.is_scrubbing(k)
                 {
@@ -1570,6 +1584,17 @@ impl Slots {
             }
         }
         false
+    }
+    /// Whether one of the first `n` render pass slots can be claimed now.
+    #[allow(dead_code)]
+    pub(crate) fn pass_available(&self, n: usize) -> bool {
+        let limit = n.min(sizes::RENDER_SLOTS);
+        let mask = if limit >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << limit) - 1
+        };
+        self.pass_available_in_mask(mask)
     }
     /// Whether any render pass slot is currently being scrubbed off-lock.
     pub(crate) fn scrubbing_active(&self) -> bool {
@@ -1802,12 +1827,16 @@ impl Slots {
         }
         true
     }
-    /// Verifies that hardware compute UMA slot `slot` has no in-flight, pending, or quarantined
-    /// work referencing shared manager `uma_id`, and clears `uma_live[slot]` if it still names
-    /// `uma_id` so the next submission rebuilds its free-slot record after regrowing the pool.
-    /// Leaves `uma_bound[slot]` intact so the ASC-cached record last seen by firmware is never
-    /// overwritten.
-    pub(crate) fn detach_idle_compute_uma(&mut self, slot: usize, uma_id: u64) -> bool {
+    /// Verifies that hardware compute UMA slot `slot` has been displaced from firmware's
+    /// `uma_mgr_table[COMPUTE_UMA_SLOT + slot]` (`retained_uma[slot]`, `aborted_uma[slot]`,
+    /// `pending_uma`, `uma_live[slot]`) and has no in-flight, pending, or quarantined work
+    /// referencing shared manager `uma_id` / `uma_lease` before shrinking its backing pool.
+    pub(crate) fn detach_idle_compute_uma(
+        &mut self,
+        slot: usize,
+        uma_id: u64,
+        uma_lease: &Arc<FwLease>,
+    ) -> bool {
         if slot >= sizes::COMPUTE_UMA_SLOTS {
             return false;
         }
@@ -1817,6 +1846,26 @@ impl Slots {
             || c.uma_dirty_recs[slot] != 0
             || c.uma_shared_flights[slot] != 0
             || c.uma_private_flights[slot] != 0
+        {
+            return false;
+        }
+        if c.retained_uma[slot]
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, uma_lease))
+        {
+            return false;
+        }
+        if c.aborted_uma[slot]
+            .iter()
+            .flatten()
+            .any(|prev| Arc::ptr_eq(prev, uma_lease))
+        {
+            return false;
+        }
+        if c.pending_uma
+            .iter()
+            .flatten()
+            .any(|prev| Arc::ptr_eq(prev, uma_lease))
         {
             return false;
         }
@@ -1835,7 +1884,7 @@ impl Slots {
             return false;
         }
         if c.uma_live[slot].is_some_and(|live| live.id == uma_id) {
-            c.uma_live[slot] = None;
+            return false;
         }
         true
     }

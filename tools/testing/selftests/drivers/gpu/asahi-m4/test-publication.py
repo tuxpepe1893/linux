@@ -322,6 +322,7 @@ impl Slots{
     fn compute_exhausted_within(&self,_units:usize)->bool{self.compute_exhausted}fn compute_exhausted_in_mask(&self,_mask:u64)->bool{self.compute_exhausted}
     fn compute_uma_quarantined(&self,_mask:u32)->bool{false}
     fn render_exhausted_within(&self,_passes:usize)->bool{self.render_exhausted}
+    fn render_exhausted_in_mask(&self,mask:u64)->bool{self.render_exhausted||mask==0}
     fn release(&mut self,_claims:&mut Claims){self.releases+=1;}
     fn quarantine(&mut self,_claims:&mut Claims){self.quarantines+=1;}
 }
@@ -457,6 +458,10 @@ impl Firmware {
     __RENDER_CAN_PIPELINE__
     __HOLD_CAUSE_FN__
     __NOTE_HOLD__
+    fn render_compatible_mask(&self,job:&Job,_r:&RenderCommand)->Result<u64>{
+        let n=job.resources.render_passes()?.min(64);
+        Ok(if n>=64{u64::MAX}else{(1u64<<n)-1})
+    }
     fn blocked_on_slot_headroom(&self,job:&Arc<Job>)->bool{
         if self.engine.flights.is_empty()||self.needs_engine_drain(job){return false;}
         if job.check_command_dependencies(job.progress.sent()).is_err(){return false;}
@@ -1079,6 +1084,7 @@ impl QueueBehindSlots{
     fn compute_exhausted_in_mask(&self,mask:u64)->bool{self.compute_exhausted||mask==0}
     fn compute_uma_quarantined(&self,mask:u32)->bool{(self.quarantined_uma_mask&mask)!=0}
     fn render_exhausted(&self)->bool{self.render_exhausted}
+    fn render_exhausted_in_mask(&self,mask:u64)->bool{self.render_exhausted||mask==0}
     fn compute_available(&self,_n:usize)->bool{self.compute_available}
     fn compute_available_in_mask(&self,_mask:u64)->bool{self.compute_available}
     fn compute_available_in_mask_for_pipe(&self,mask:u64,pipe:usize)->bool{
@@ -1089,6 +1095,7 @@ impl QueueBehindSlots{
         self.compute_available && (pipe == 0 || n > hw::sizes::PIPE1_COMPUTE_START)
     }
     fn pass_available(&self,_n:usize)->bool{self.pass_available}
+    fn pass_available_in_mask(&self,mask:u64)->bool{self.pass_available&&mask!=0}
     fn abandoned_compute_pipes(&self)->u32{0}
 }
 mod resources { pub const BASE_COMPUTE_UNITS: usize = 2; }
@@ -1145,6 +1152,10 @@ mod queue_behind_scope {
     impl QueueBehindHost {
         fn vm_compute_pipes(&self) -> usize { VM_COMPUTE_PIPES.with(|p| p.get()) }
         fn render_beside_long_compute(&self) -> bool { RENDER_BESIDE_LONG_COMPUTE.with(|p| p.get()) }
+        fn render_compatible_mask(&self, job: &Job, _r: &RenderCommand) -> Result<u64> {
+            let n = job.resources.render_passes()?.min(64);
+            Ok(if n >= 64 { u64::MAX } else { (1u64 << n) - 1 })
+        }
         __RENDER_PAIR_FOR__
         __RENDER_HANDOFF_PAIR__
         __RENDER_COMPUTE_CONFLICT__
@@ -3140,6 +3151,10 @@ mod compute_horizon_scope {
     impl Resources {
         fn render_pass(&self, k: usize) -> Result<&Pass> {
             self.passes.get(k).ok_or(ENOENT)
+        }
+        fn render_pass_tpc_tilemap(&self, k: usize) -> Result<(&PassBuf, &PassBuf)> {
+            let p = self.render_pass(k)?;
+            Ok((&p.tpc, &p.tpc))
         }
     }
     struct RecVm { slot: u32, status: Arc<crate::g17::status::VmStatus> }

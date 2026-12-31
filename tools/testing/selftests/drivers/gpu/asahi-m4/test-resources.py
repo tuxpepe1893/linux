@@ -133,6 +133,7 @@ pub mod sync {
         pub fn ptr_eq(a:&Self,b:&Self)->bool{std::sync::Arc::ptr_eq(&a.inner,&b.inner)}
     }
     impl<T>Clone for Arc<T>{fn clone(&self)->Self{Self{inner:self.inner.clone()}}}
+    impl<T>AsRef<T> for Arc<T>{fn as_ref(&self)->&T{&self.inner}}
     impl<T>std::ops::Deref for Arc<T>{type Target=T;fn deref(&self)->&T{&self.inner}}
     pub struct UniqueArc<T>(core::mem::MaybeUninit<T>);
     pub struct InitUniqueArc<T>(T);
@@ -4449,7 +4450,7 @@ pub mod g16 {
 
         let (t0_start, t0_end) = EXT_RENDER_TIERS[0];
         let (t0_mem, t0_va) = render_ext_tier_bytes(t0_end - t0_start);
-        assert_eq!(t0_va, 23_003_136);
+        assert_eq!(t0_va, 13_565_952);
         let free_va = 180 * MIB;
         let reserve_check = optional_ext_admitted(crate::memacct::Headroom::default(), free_va, t0_mem, t0_va);
         assert!(!reserve_check);

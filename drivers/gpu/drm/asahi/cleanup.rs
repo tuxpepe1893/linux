@@ -20,6 +20,19 @@ use kernel::{
 
 static QUEUE: AtomicPtr<bindings::workqueue_struct> = AtomicPtr::new(ptr::null_mut());
 
+/// Waits for all already-queued deferred cleanup items to finish. Must only be called from a
+/// sleepable context that does not hold locks acquired by deferred drops (`Vm::unmap` / `Uat`).
+#[cfg(CONFIG_DRM_ASAHI_G16)]
+pub(crate) fn flush() {
+    let raw = QUEUE.load(Ordering::Acquire);
+    if !raw.is_null() {
+        // SAFETY: Module ownership retains `QUEUE` while any driver caller runs.
+        // `flush_workqueue()` is a C macro expanding to `__flush_workqueue()` for
+        // non-system workqueues; `QUEUE` is our private module-owned workqueue.
+        unsafe { bindings::__flush_workqueue(raw) };
+    }
+}
+
 /// Destroyed by module exit after platform-driver unregister, never by a worker.
 pub(crate) struct QueueOwner(NonNull<bindings::workqueue_struct>);
 

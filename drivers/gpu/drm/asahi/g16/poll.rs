@@ -149,7 +149,10 @@ impl Shared {
         let hold_ns = firmware
             .power
             .idle_hold_recheck_ns(now_ns(), firmware.session.idle_power_off());
-        let Some(delay_ns) = [base_ns, hold_ns].into_iter().flatten().min() else {
+        let devctl_ns = firmware
+            .devctl_doorbell_pending()
+            .then_some(super::power::policy::IDLE_HOLD_RETRY_NS);
+        let Some(delay_ns) = [base_ns, hold_ns, devctl_ns].into_iter().flatten().min() else {
             return;
         };
         self.mod_poll(kernel::time::msecs_to_jiffies(delay_ns.div_ceil(1_000_000) as u32).max(1));
@@ -769,10 +772,13 @@ impl Firmware {
         // back-to-back shallow submissions do not repeat them, under the device lock, between
         // one completion and the next SUBMIT. `run_poll()` queues a backup poll for them.
         if !had_flights {
-            let full = housekeeping_due || self.recovery.receipt_fault || {
-                self.drain_events_and_stats()?;
-                self.recovery_pending()?
-            };
+            let full = housekeeping_due
+                || self.recovery.receipt_fault
+                || self.devctl_doorbell_pending()
+                || {
+                    self.drain_events_and_stats()?;
+                    self.recovery_pending()?
+                };
             if full {
                 self.session.check()?;
                 self.objects.health()?;

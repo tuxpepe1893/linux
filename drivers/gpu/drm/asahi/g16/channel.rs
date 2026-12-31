@@ -87,6 +87,72 @@ impl Ring {
     }
 }
 
+/// Failure of a device-control submission, distinguishing whether the record became visible
+/// to firmware (`set_write` + `wmb` + `devctl_producer = next`) and whether its doorbell
+/// notification was delivered.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DevctlSubmitError {
+    /// Failed before advancing the device-control producer: firmware cannot observe the record,
+    /// so any speculative backing globals update may be rolled back safely.
+    Unpublished(Error),
+    /// Producer advanced (record published), but the doorbell notification could not be sent
+    /// within the retry window. `Channels::devctl_doorbell_pending` remains set so subsequent
+    /// drains/reconciliations retry that existing doorbell without advancing `devctl_producer`
+    /// again; callers must not roll back backing globals.
+    NotifyFailed(Error),
+    /// Failed at or after advancing the device-control producer (uncertain `set_write`,
+    /// firmware halt while awaiting completion, or completion timeout). Callers must not roll
+    /// back backing globals to a contradicting value.
+    Published(Error),
+}
+
+impl DevctlSubmitError {
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::Unpublished(error) | Self::NotifyFailed(error) | Self::Published(error) => {
+                error
+            }
+        }
+    }
+
+    pub(crate) fn is_published(self) -> bool {
+        !matches!(self, Self::Unpublished(_))
+    }
+}
+
+/// Whether a mailbox doorbell error reflects retryable TX FIFO backpressure rather than
+/// a permanent transport or device failure.
+pub(crate) fn is_retryable_doorbell_error(error: Error) -> bool {
+    error == ETIMEDOUT || error == EBUSY || error == EAGAIN
+}
+
+/// Outcome of a non-blocking idle power-off policy update ([`Firmware::try_set_idle_power_off`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdlePolicyOutcome {
+    /// Policy was not published (ring busy, firmware halted, or pre-publication idle gate);
+    /// host hold state is unchanged and the caller may retry later.
+    Deferred,
+    /// Policy took effect (published and doorbell delivered, or idle-gated release proven by
+    /// the PPL handoff powered byte).
+    Applied,
+    /// Policy record was published (`devctl_producer` and `GLOBALS_IDLE_POWER_OFF` updated),
+    /// but the non-blocking doorbell send hit retryable mailbox TX backpressure.
+    /// `Channels::devctl_doorbell_pending` stays set so delayed polling retries that existing
+    /// doorbell without advancing `devctl_producer` or fail-stopping the GPU.
+    DoorbellPending,
+}
+
+/// Last idle-power-off policy command posted on the device-control ring, tracked separately
+/// from host hold policy (`Power::idle_hold`) so host transitions (`released()`, `reset()`)
+/// never erase evidence of an in-flight or unconfirmed firmware devctl command.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevctlIdlePolicy {
+    /// `allow_idle` value of the last published (or confirmed idle-gated) command.
+    pub(crate) allow_idle: bool,
+    /// `true` until firmware confirms `read == devctl_producer && completion == devctl_producer`.
+    pub(crate) pending: bool,
+}
+
 /// Maximum firmware log entries printed per recovery before suppressing excess entries.
 pub(crate) const RECOVERY_FWLOG_CAP: usize = 32;
 
@@ -108,6 +174,18 @@ pub(crate) struct Channels {
     producer: [u32; 3],
     /// Host producer of the device-control ring.
     devctl_producer: u32,
+    /// Last idle-power-off policy command published to firmware (independent of host hold state).
+    idle_policy_posted: Option<DevctlIdlePolicy>,
+    /// `true` if `devctl.set_write()` itself errored, leaving firmware visibility indeterminate
+    /// until firmware restarts cleanly.
+    devctl_uncertain: bool,
+    /// `true` when `devctl_producer` was published but its doorbell notification has not yet
+    /// been accepted by the mailbox transport; retried without advancing `devctl_producer`.
+    devctl_doorbell_pending: bool,
+    /// Publication timestamp of the currently pending doorbell (`devctl_producer`).
+    /// Retained for the lifetime of that published producer and cleared only on
+    /// successful doorbell delivery, confirmed completion, or warm firmware restart.
+    devctl_doorbell_since: Option<Instant<Monotonic>>,
 }
 
 fn fw_object(objects: &mut Objects, size: usize, cached: bool) -> Result<Arc<FwObject>> {
@@ -163,7 +241,68 @@ impl Channels {
             _fwctl: fwctl,
             producer: [0; 3],
             devctl_producer: 0,
+            idle_policy_posted: None,
+            devctl_uncertain: false,
+            devctl_doorbell_pending: false,
+            devctl_doorbell_since: None,
         })
+    }
+
+    /// Whether a published device-control record still has an undelivered doorbell notification.
+    pub(crate) fn devctl_doorbell_pending(&self) -> bool {
+        self.devctl_doorbell_pending
+    }
+
+    /// Whether the device-control ring has confirmed both consumption (`read == producer`) and
+    /// completion (`completion == producer`) of every published record, with no uncertain write.
+    pub(crate) fn devctl_idle(&self) -> Result<bool> {
+        if self.devctl_uncertain {
+            return Err(EIO);
+        }
+        Ok(self.devctl.read()? == self.devctl_producer
+            && self.devctl.completion()? == self.devctl_producer)
+    }
+
+    /// Marks any previously posted idle-policy command as settled once `devctl_idle()` holds.
+    pub(crate) fn note_devctl_settled(&mut self) {
+        if !self.devctl_uncertain {
+            self.devctl_doorbell_pending = false;
+            self.devctl_doorbell_since = None;
+            if let Some(policy) = self.idle_policy_posted.as_mut() {
+                policy.pending = false;
+            }
+        }
+    }
+
+    /// Records the latest firmware-visible idle-power-off policy command and whether its
+    /// completion is still pending.
+    pub(crate) fn note_idle_policy_posted(&mut self, allow_idle: bool, pending: bool) {
+        self.idle_policy_posted = Some(DevctlIdlePolicy {
+            allow_idle,
+            pending: pending || self.devctl_uncertain || self.devctl_doorbell_pending,
+        });
+    }
+
+    /// Whether a published idle-power-off command still awaits confirmed firmware completion.
+    pub(crate) fn idle_policy_pending(&self) -> bool {
+        self.devctl_uncertain
+            || self.devctl_doorbell_pending
+            || self
+                .idle_policy_posted
+                .is_some_and(|policy| policy.pending)
+    }
+
+    /// Last firmware-visible idle-power-off policy recorded on the device-control ring, if any.
+    pub(crate) fn posted_idle_policy(&self) -> Option<DevctlIdlePolicy> {
+        self.idle_policy_posted
+    }
+
+    /// Clears host-tracked devctl idle-policy state after a warm firmware restart.
+    pub(crate) fn reset_idle_policy_after_restart(&mut self) {
+        self.idle_policy_posted = None;
+        self.devctl_uncertain = false;
+        self.devctl_doorbell_pending = false;
+        self.devctl_doorbell_since = None;
     }
 
     /// A submit channel's ring.
@@ -460,11 +599,231 @@ impl Channels {
     }
 }
 
+/// Delivers (or retries) the device-control doorbell notification for the already-published
+/// `channels.devctl_producer` without advancing the producer again. Preserves the producer's
+/// original `channels.devctl_doorbell_since` deadline across retries (including synchronous
+/// draining on suspend), checks that deadline before every attempt, and uses non-blocking
+/// `send_nowait()` with bounded 1 ms polling while draining receive rings and checking
+/// firmware health.
+fn deliver_devctl_doorbell(
+    session: &mut Session,
+    channels: &mut Channels,
+    events: &mut Events,
+    init: &InitData,
+    start: &Instant<Monotonic>,
+) -> Result {
+    let dev = session.dev.clone();
+    let producer = channels.devctl_producer;
+    let origin = *channels.devctl_doorbell_since.get_or_insert(*start);
+    let expired = || origin.elapsed() > Delta::from_millis(2000);
+    loop {
+        if channels.devctl.read()? == producer && channels.devctl.completion()? == producer {
+            channels.devctl_doorbell_pending = false;
+            channels.note_devctl_settled();
+            return Ok(());
+        }
+        if init.halted()? {
+            channels.log_stop(
+                session,
+                init,
+                "firmware halted awaiting device-control doorbell",
+            );
+            return Err(EBUSY);
+        }
+        if expired() {
+            session.check()?;
+            return Err(ETIMEDOUT);
+        }
+        match session.send_nowait(hw::ep::DOORBELL, hw::engine::DEVCTL_DOORBELL) {
+            Ok(()) => {
+                channels.devctl_doorbell_pending = false;
+                channels.devctl_doorbell_since = None;
+                return Ok(());
+            }
+            Err(error) => {
+                channels.devctl_doorbell_pending = true;
+                channels.drain_rings(&dev, events)?;
+                session.check()?;
+                if init.halted()? {
+                    channels.log_stop(
+                        session,
+                        init,
+                        "firmware halted awaiting device-control doorbell",
+                    );
+                    return Err(EBUSY);
+                }
+                if !is_retryable_doorbell_error(error) {
+                    return Err(error);
+                }
+                if expired() {
+                    return Err(ETIMEDOUT);
+                }
+                fsleep(Delta::from_micros(1000));
+            }
+        }
+    }
+}
+
+/// Bounded wait until every previously published device-control record has been both consumed
+/// (`read == producer`) and completed (`completion == producer`), first retrying any pending
+/// doorbell notification without advancing the producer, draining receive rings, and checking
+/// firmware health on every iteration. Returns `EBUSY` if firmware halts for recovery,
+/// `ETIMEDOUT` on deadline expiry, or `EIO` if a prior producer write failed uncertainly.
+pub(crate) fn drain_devctl(
+    session: &mut Session,
+    channels: &mut Channels,
+    events: &mut Events,
+    init: &InitData,
+    why_opcode: Option<u32>,
+    start: &Instant<Monotonic>,
+) -> Result {
+    if channels.devctl_uncertain {
+        return Err(EIO);
+    }
+    if channels.devctl_doorbell_pending {
+        deliver_devctl_doorbell(session, channels, events, init, start)?;
+    }
+    let dev = session.dev.clone();
+    let producer = channels.devctl_producer;
+    let expired = || start.elapsed() > Delta::from_millis(2000);
+    while channels.devctl.read()? != producer || channels.devctl.completion()? != producer {
+        channels.drain_rings(&dev, events)?;
+        session.check()?;
+        if init.halted()? {
+            channels.log_stop(
+                session,
+                init,
+                "firmware halted awaiting device-control completion",
+            );
+            return Err(EBUSY);
+        }
+        if expired() {
+            let read = channels.devctl.read().unwrap_or(u32::MAX);
+            let completion = channels.devctl.completion().unwrap_or(u32::MAX);
+            if let Some(opcode) = why_opcode {
+                dev_err!(
+                    dev,
+                    "control {:#x}: earlier record not completed (read={} completion={} producer={})\n",
+                    opcode,
+                    read,
+                    completion,
+                    producer
+                );
+            } else {
+                dev_err!(
+                    dev,
+                    "devctl drain timed out (read={} completion={} producer={})\n",
+                    read,
+                    completion,
+                    producer
+                );
+            }
+            return Err(ETIMEDOUT);
+        }
+        fsleep(Delta::from_micros(1000));
+    }
+    channels.note_devctl_settled();
+    Ok(())
+}
+
 /// Posts one 0x40-byte device-control record (EP 0x21 `0x0084000000000011`) behind the earlier
-/// ones (one posted without waiting may still be pending: wait for its consumption first) and,
-/// with `wait`, waits for its consumption and completion. A firmware halted for recovery consumes
-/// nothing until the host's resume: EBUSY then, so the caller can answer the halt instead of
-/// timing out. Callers serialize (the device lock once the backend runs).
+/// ones (waiting for both consumption and completion of any earlier async record first) and,
+/// with `wait`, waits for its consumption and completion. Distinguishes failures conclusively
+/// before publication (`DevctlSubmitError::Unpublished`), doorbell delivery failures after
+/// publication (`DevctlSubmitError::NotifyFailed`, retried within the bounded deadline without
+/// advancing `devctl_producer` again), and post-publication completion failures
+/// (`DevctlSubmitError::Published`). Callers serialize under the device lock once running.
+pub(crate) fn devctl_submit_tracked(
+    session: &mut Session,
+    channels: &mut Channels,
+    events: &mut Events,
+    init: &InitData,
+    record: &DevCtl,
+    wait: bool,
+) -> core::result::Result<(), DevctlSubmitError> {
+    let dev = session.dev.clone();
+    let start = Instant::<Monotonic>::now();
+    let expired = || start.elapsed() > Delta::from_millis(2000);
+    let opcode = record.opcode();
+    drain_devctl(session, channels, events, init, Some(opcode), &start)
+        .map_err(DevctlSubmitError::Unpublished)?;
+    let producer = channels.devctl_producer;
+    let next = (producer + 1) % RING_SLOTS;
+    channels
+        .devctl
+        .ring
+        .write(producer as usize * rings::DEVCTL_RECORD, &record.to_bytes())
+        .map_err(DevctlSubmitError::Unpublished)?;
+    wmb();
+    session
+        .set_generation(next)
+        .map_err(DevctlSubmitError::Unpublished)?;
+    if let Err(error) = channels.devctl.set_write(next) {
+        channels.devctl_uncertain = true;
+        return Err(DevctlSubmitError::Published(error));
+    }
+    wmb();
+    channels.devctl_producer = next;
+    channels.devctl_doorbell_pending = true;
+    // Record retry start at publication (before the first send) and retain it across
+    // runtime retries, firmware recovery, and synchronous drains for this producer.
+    channels.devctl_doorbell_since = Some(Instant::<Monotonic>::now());
+    if !wait {
+        // Non-blocking runtime path: use `send_nowait()` (`apple_mbox_send_nowait()`) so a
+        // full TX FIFO never blocks under `Shared::state` for the 500 ms synchronous timeout.
+        match session.send_nowait(hw::ep::DOORBELL, hw::engine::DEVCTL_DOORBELL) {
+            Ok(()) => {
+                channels.devctl_doorbell_pending = false;
+                channels.devctl_doorbell_since = None;
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(DevctlSubmitError::NotifyFailed(error));
+            }
+        }
+    }
+    deliver_devctl_doorbell(session, channels, events, init, &start)
+        .map_err(DevctlSubmitError::NotifyFailed)?;
+    loop {
+        channels
+            .drain_rings(&dev, events)
+            .map_err(DevctlSubmitError::Published)?;
+        session.check().map_err(DevctlSubmitError::Published)?;
+        if channels
+            .devctl
+            .read()
+            .map_err(DevctlSubmitError::Published)?
+            == next
+            && channels
+                .devctl
+                .completion()
+                .map_err(DevctlSubmitError::Published)?
+                == next
+        {
+            channels.note_devctl_settled();
+            return Ok(());
+        }
+        if init.halted().map_err(DevctlSubmitError::Published)? {
+            channels.log_stop(session, init, "firmware halted awaiting a control");
+            return Err(DevctlSubmitError::Published(EBUSY));
+        }
+        if expired() {
+            dev_err!(
+                dev,
+                "control {:#x}: read={} completion={} producer={}\n",
+                opcode,
+                channels.devctl.read().unwrap_or(u32::MAX),
+                channels.devctl.completion().unwrap_or(u32::MAX),
+                next
+            );
+            return Err(DevctlSubmitError::Published(ETIMEDOUT));
+        }
+        fsleep(Delta::from_micros(1000));
+    }
+}
+
+/// Posts one 0x40-byte device-control record (EP 0x21 `0x0084000000000011`) behind the earlier
+/// ones and, with `wait`, waits for its consumption and completion.
 pub(crate) fn devctl_submit(
     session: &mut Session,
     channels: &mut Channels,
@@ -473,76 +832,33 @@ pub(crate) fn devctl_submit(
     record: &DevCtl,
     wait: bool,
 ) -> Result {
-    let dev = session.dev.clone();
-    let producer = channels.devctl_producer;
-    let next = (producer + 1) % RING_SLOTS;
-    let start = Instant::<Monotonic>::now();
-    let expired = || start.elapsed() > Delta::from_millis(2000);
-    let opcode = record.opcode();
-    while channels.devctl.read()? != producer {
-        channels.drain_rings(&dev, events)?;
-        session.check()?;
-        if init.halted()? {
-            channels.log_stop(session, init, "firmware halted before a control was posted");
-            return Err(EBUSY);
-        }
-        if expired() {
-            dev_err!(
-                dev,
-                "control {:#x}: earlier record not consumed (read={} producer={})\n",
-                opcode,
-                channels.devctl.read()?,
-                producer
-            );
-            return Err(ETIMEDOUT);
-        }
-        fsleep(Delta::from_micros(1000));
-    }
-    channels
-        .devctl
-        .ring
-        .write(producer as usize * rings::DEVCTL_RECORD, &record.to_bytes())?;
-    wmb();
-    session.set_generation(next)?;
-    channels.devctl.set_write(next)?;
-    wmb();
-    channels.devctl_producer = next;
-    session.send(hw::ep::DOORBELL, hw::engine::DEVCTL_DOORBELL)?;
-    if !wait {
-        return Ok(());
-    }
-    loop {
-        channels.drain_rings(&dev, events)?;
-        session.check()?;
-        if channels.devctl.read()? == next && channels.devctl.completion()? == next {
-            return Ok(());
-        }
-        if init.halted()? {
-            channels.log_stop(session, init, "firmware halted awaiting a control");
-            return Err(EBUSY);
-        }
-        if expired() {
-            dev_err!(
-                dev,
-                "control {:#x}: read={} completion={} producer={}\n",
-                opcode,
-                channels.devctl.read()?,
-                channels.devctl.completion()?,
-                next
-            );
-            return Err(ETIMEDOUT);
-        }
-        fsleep(Delta::from_micros(1000));
-    }
+    devctl_submit_tracked(session, channels, events, init, record, wait)
+        .map_err(DevctlSubmitError::into_error)
 }
 
 impl Firmware {
-    /// Posts a device-control record; with `wait` waits for its consumption and completion,
-    /// otherwise returns once posted. EBUSY while the firmware is halted; the transport error if
-    /// the session failed.
-    #[allow(dead_code)]
-    pub(crate) fn devctl(&mut self, record: &DevCtl, wait: bool) -> Result {
-        devctl_submit(
+    /// Waits within the bounded device-control deadline for every published devctl record to
+    /// confirm both consumption (`read == producer`) and completion (`completion == producer`),
+    /// draining firmware receive rings and checking firmware health along the way.
+    pub(crate) fn drain_devctl_locked(&mut self) -> Result {
+        let start = Instant::<Monotonic>::now();
+        drain_devctl(
+            &mut self.session,
+            &mut self.channels,
+            &mut self.events,
+            &self.init,
+            None,
+            &start,
+        )
+    }
+
+    /// Posts a device-control record with explicit pre-/post-publication failure classification.
+    pub(crate) fn devctl_tracked(
+        &mut self,
+        record: &DevCtl,
+        wait: bool,
+    ) -> core::result::Result<(), DevctlSubmitError> {
+        devctl_submit_tracked(
             &mut self.session,
             &mut self.channels,
             &mut self.events,
@@ -552,21 +868,93 @@ impl Firmware {
         )
     }
 
-    /// Non-blocking update of the firmware idle power-off policy (`DevCtl::idle_power_off`).
-    /// Keeps `GLOBALS_IDLE_POWER_OFF` synchronized for firmware re-import and skips posting if
-    /// the device-control ring still has an unconsumed record, firmware is halted, or the GPU
-    /// cores are currently idle-power-gated (`Session::set_generation()` returns `EAGAIN`).
-    ///
-    /// When `allow_idle` is `true` and the GPU cores are already idle-power-gated with no
-    /// unconsumed device-control record pending, keeps `GLOBALS_IDLE_POWER_OFF = 1` and returns
-    /// `Ok(true)` so the caller releases the host hold cleanly without spinning while idle.
-    /// When `allow_idle` is `false` and `devctl` defers with `EAGAIN` or `EBUSY` before
-    /// publication, restores `GLOBALS_IDLE_POWER_OFF` and returns `Ok(false)` so the caller
-    /// retries on a later pass without stalling or fail-stopping under `Shared::state`.
-    pub(crate) fn try_set_idle_power_off(&mut self, allow_idle: bool) -> Result<bool> {
-        if self.init.halted()? || self.channels.devctl.read()? != self.channels.devctl_producer {
+    /// Posts a device-control record; with `wait` waits for its consumption and completion,
+    /// otherwise returns once posted. EBUSY while the firmware is halted; the transport error if
+    /// the session failed.
+    #[allow(dead_code)]
+    pub(crate) fn devctl(&mut self, record: &DevCtl, wait: bool) -> Result {
+        self.devctl_tracked(record, wait)
+            .map_err(DevctlSubmitError::into_error)
+    }
+
+    /// Whether a published device-control record still has an undelivered doorbell notification.
+    pub(crate) fn devctl_doorbell_pending(&self) -> bool {
+        self.channels.devctl_doorbell_pending()
+    }
+
+    /// Non-blocking retry of a previously published device-control record whose doorbell hit
+    /// retryable mailbox backpressure. Returns `Ok(true)` when no doorbell remains pending,
+    /// `Ok(false)` while retryable backpressure persists (within the bounded retry window) or
+    /// firmware is halted for recovery, and `Err(error)` on uncertain writes, dead transport,
+    /// non-retryable mailbox errors, or permanently exhausted retry window.
+    pub(crate) fn service_pending_devctl_doorbell(&mut self) -> Result<bool> {
+        if self.channels.devctl_uncertain {
+            return Err(EIO);
+        }
+        if !self.channels.devctl_doorbell_pending {
+            return Ok(true);
+        }
+        if self.channels.devctl_idle()? {
+            self.channels.note_devctl_settled();
+            return Ok(true);
+        }
+        if self.init.halted()? {
             return Ok(false);
         }
+        // Enforce the producer's original 2,000 ms retry window BEFORE attempting another
+        // non-blocking send so total elapsed retry time stays strictly bounded.
+        let started = *self
+            .channels
+            .devctl_doorbell_since
+            .get_or_insert_with(Instant::<Monotonic>::now);
+        if started.elapsed() > Delta::from_millis(2000) {
+            self.session.transport()?;
+            return Err(ETIMEDOUT);
+        }
+        match self
+            .session
+            .send_nowait(hw::ep::DOORBELL, hw::engine::DEVCTL_DOORBELL)
+        {
+            Ok(()) => {
+                self.channels.devctl_doorbell_pending = false;
+                self.channels.devctl_doorbell_since = None;
+                Ok(true)
+            }
+            Err(error) => {
+                self.session.transport()?;
+                if self.init.halted()? {
+                    return Ok(false);
+                }
+                if is_retryable_doorbell_error(error) {
+                    if started.elapsed() > Delta::from_millis(2000) {
+                        return Err(ETIMEDOUT);
+                    }
+                    return Ok(false);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Non-blocking update of the firmware idle power-off policy (`DevCtl::idle_power_off`).
+    /// Keeps `GLOBALS_IDLE_POWER_OFF` synchronized for firmware re-import and skips posting if
+    /// the device-control ring still has an unconsumed or incomplete record, firmware is halted,
+    /// or the GPU cores are currently idle-power-gated (`Session::set_generation()` returns
+    /// `EAGAIN`).
+    ///
+    /// Only failures conclusively before publication (`DevctlSubmitError::Unpublished`) roll back
+    /// `GLOBALS_IDLE_POWER_OFF`. Once a command is published, retryable mailbox backpressure
+    /// returns `Ok(IdlePolicyOutcome::DoorbellPending)` so delayed polling retries the existing
+    /// doorbell without advancing `devctl_producer` or fail-stopping the GPU. Uncertain writes,
+    /// dead transport, and unrecoverable mailbox errors still propagate `Err(error)`.
+    pub(crate) fn try_set_idle_power_off(&mut self, allow_idle: bool) -> Result<IdlePolicyOutcome> {
+        if !self.service_pending_devctl_doorbell()? {
+            return Ok(IdlePolicyOutcome::Deferred);
+        }
+        if self.init.halted()? || !self.channels.devctl_idle()? {
+            return Ok(IdlePolicyOutcome::Deferred);
+        }
+        self.channels.note_devctl_settled();
         let prev = {
             let globals = self.init.globals.as_ref().ok_or(ENODEV)?;
             let prev = globals.r32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF)?;
@@ -577,45 +965,115 @@ impl Firmware {
             prev
         };
         wmb();
-        match self.devctl(&DevCtl::idle_power_off(allow_idle), false) {
-            Ok(()) => Ok(true),
-            Err(error) if error == EAGAIN => {
-                // `Session::set_generation()` saw the GPU idle-power-gated and returned before
-                // advancing the devctl producer or ringing the doorbell. For a release, the
-                // cores are already off with no pending control record, so keep `GLOBALS = 1`
-                // and drop the host hold; for an assert, restore `GLOBALS` and retry once awake.
-                if allow_idle {
-                    return Ok(true);
+        match self.devctl_tracked(&DevCtl::idle_power_off(allow_idle), false) {
+            Ok(()) => {
+                self.channels.note_idle_policy_posted(allow_idle, true);
+                Ok(IdlePolicyOutcome::Applied)
+            }
+            Err(DevctlSubmitError::Unpublished(error)) if error == EAGAIN => {
+                // `Session::set_generation()` saw `while_powered()` return `None` and returned
+                // before advancing the devctl producer or ringing the doorbell. Only layouts with
+                // a PPL handoff powered byte prove the cores are actually off (non-handoff
+                // `AutoPmHold` can also return `EAGAIN` on transient PMGR `EBUSY` while powered).
+                if allow_idle && self.session.has_handoff_powered() {
+                    self.channels.note_idle_policy_posted(true, false);
+                    return Ok(IdlePolicyOutcome::Applied);
                 }
                 if let Some(globals) = self.init.globals.as_ref() {
                     let _ = globals.w32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF, prev);
                     wmb();
                 }
-                Ok(false)
+                Ok(IdlePolicyOutcome::Deferred)
             }
-            Err(error) if error == EBUSY => {
+            Err(DevctlSubmitError::Unpublished(error)) if error == EBUSY => {
                 // Firmware halted before posting: restore `GLOBALS` so recovery can run.
                 if let Some(globals) = self.init.globals.as_ref() {
                     let _ = globals.w32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF, prev);
                     wmb();
                 }
-                Ok(false)
+                Ok(IdlePolicyOutcome::Deferred)
             }
-            Err(error) => Err(error),
+            Err(DevctlSubmitError::Unpublished(error)) => {
+                if let Some(globals) = self.init.globals.as_ref() {
+                    let _ = globals.w32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF, prev);
+                    wmb();
+                }
+                Err(error)
+            }
+            Err(DevctlSubmitError::NotifyFailed(error)) => {
+                // Producer already advanced: keep `GLOBALS_IDLE_POWER_OFF` aligned with the posted
+                // command and retain `devctl_doorbell_since`. Retryable mailbox backpressure (or a
+                // concurrent halt for recovery) recovers via delayed polling instead of
+                // fail-stopping the GPU; dead transport or hard errors still propagate.
+                self.channels.note_idle_policy_posted(allow_idle, true);
+                self.session.transport()?;
+                if self.init.halted()? {
+                    return Ok(IdlePolicyOutcome::DoorbellPending);
+                }
+                if is_retryable_doorbell_error(error) {
+                    return Ok(IdlePolicyOutcome::DoorbellPending);
+                }
+                Err(error)
+            }
+            Err(DevctlSubmitError::Published(error)) => {
+                // Uncertain `set_write`: keep `GLOBALS_IDLE_POWER_OFF` aligned and fail-stop.
+                self.channels.note_idle_policy_posted(allow_idle, true);
+                Err(error)
+            }
         }
     }
 
-    /// Synchronously restores firmware-managed idle power-off before system sleep.
-    pub(crate) fn set_idle_power_off_sync(&mut self, allow_idle: bool) -> Result {
-        self.init.globals.as_ref().ok_or(ENODEV)?.w32(
-            super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
-            u32::from(allow_idle),
-        )?;
+    /// Synchronously updates firmware idle power-off policy, first draining any earlier
+    /// device-control record to confirmed completion and only rolling back
+    /// `GLOBALS_IDLE_POWER_OFF` when submission failed conclusively before publication.
+    pub(crate) fn set_idle_power_off_sync(
+        &mut self,
+        allow_idle: bool,
+    ) -> core::result::Result<(), DevctlSubmitError> {
+        self.drain_devctl_locked()
+            .map_err(DevctlSubmitError::Unpublished)?;
+        let prev = {
+            let globals = self
+                .init
+                .globals
+                .as_ref()
+                .ok_or(DevctlSubmitError::Unpublished(ENODEV))?;
+            let prev = globals
+                .r32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF)
+                .map_err(DevctlSubmitError::Unpublished)?;
+            globals
+                .w32(
+                    super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
+                    u32::from(allow_idle),
+                )
+                .map_err(DevctlSubmitError::Unpublished)?;
+            prev
+        };
         wmb();
-        match self.devctl(&DevCtl::idle_power_off(allow_idle), true) {
-            Ok(()) => Ok(()),
-            Err(error) if allow_idle && error == EAGAIN => Ok(()),
-            Err(error) => Err(error),
+        match self.devctl_tracked(&DevCtl::idle_power_off(allow_idle), true) {
+            Ok(()) => {
+                self.channels.note_idle_policy_posted(allow_idle, false);
+                Ok(())
+            }
+            Err(DevctlSubmitError::Unpublished(error))
+                if allow_idle && error == EAGAIN && self.session.has_handoff_powered() =>
+            {
+                self.channels.note_idle_policy_posted(true, false);
+                Ok(())
+            }
+            Err(DevctlSubmitError::Unpublished(error)) => {
+                if let Some(globals) = self.init.globals.as_ref() {
+                    let _ = globals.w32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF, prev);
+                    wmb();
+                }
+                Err(DevctlSubmitError::Unpublished(error))
+            }
+            Err(err @ (DevctlSubmitError::NotifyFailed(_) | DevctlSubmitError::Published(_))) => {
+                // Already published (or uncertain at `set_write`): retain the posted policy in
+                // `GLOBALS_IDLE_POWER_OFF` and mark completion pending for later reconciliation.
+                self.channels.note_idle_policy_posted(allow_idle, true);
+                Err(err)
+            }
         }
     }
 
@@ -635,6 +1093,9 @@ impl Firmware {
         let aux = self.drain_auxiliary_rings();
         if result.is_ok() {
             result = aux;
+        }
+        if self.channels.idle_policy_pending() && self.channels.devctl_idle().unwrap_or(false) {
+            self.channels.note_devctl_settled();
         }
         result
     }

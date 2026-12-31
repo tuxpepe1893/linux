@@ -242,8 +242,18 @@ impl<const N: usize> Lifetime<N> {
     }
     /// [`Self::exhausted`] when only owners `0..n` exist.
     pub(crate) fn exhausted_within(&self, n: usize) -> bool {
-        (0..n.min(N)).all(|k| !self.available(k))
-            && !self
+        let limit = n.min(N);
+        let mut recoverable = false;
+        for k in 0..limit {
+            if self.available(k) {
+                return false;
+            }
+            if self.units[k].state != State::Quarantined {
+                recoverable = true;
+            }
+        }
+        !recoverable
+            || !self
                 .units
                 .iter()
                 .any(|u| matches!(u.state, State::Preparing | State::Published))
@@ -251,17 +261,24 @@ impl<const N: usize> Lifetime<N> {
     /// [`Self::exhausted`] restricted to owners selected by `mask` (bit `k` -> owner `k`).
     pub(crate) fn exhausted_in_mask(&self, mask: u64) -> bool {
         let mut rem = mask;
+        let mut recoverable = false;
         while rem != 0 {
             let k = rem.trailing_zeros() as usize;
             rem &= rem - 1;
-            if k < N && self.available(k) {
-                return false;
+            if k < N {
+                if self.available(k) {
+                    return false;
+                }
+                if self.units[k].state != State::Quarantined {
+                    recoverable = true;
+                }
             }
         }
-        !self
-            .units
-            .iter()
-            .any(|u| matches!(u.state, State::Preparing | State::Published))
+        !recoverable
+            || !self
+                .units
+                .iter()
+                .any(|u| matches!(u.state, State::Preparing | State::Published))
     }
     /// Bitmask of the owners in `0..N.min(64)` held back after an abort: quarantined for good,
     /// or abandoned and not released yet.

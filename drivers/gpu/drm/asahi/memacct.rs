@@ -862,10 +862,10 @@ impl Charge {
         }
     }
 
-    /// Counts `bytes` more as held (`held`) or as no longer held.
-    fn apply(&self, bytes: u64, held: bool) {
-        let pages = isize::try_from(bytes / PAGE_SIZE as u64).unwrap_or(isize::MAX);
-        let page_delta = if held { pages } else { -pages };
+    /// Counts `bytes` more as held (`held`) or as no longer held, updating global and per-mm
+    /// page counters by exact `page_delta` (computed from total held page counts so non-page-
+    /// aligned intermediate updates can never drift).
+    fn apply(&self, bytes: u64, page_delta: isize, held: bool) {
         match &self.kind {
             Kind::None => {}
             Kind::Kernel(ledger) => {
@@ -874,8 +874,10 @@ impl Charge {
                 } else {
                     sub(&ledger.kernel_resident, bytes);
                 }
-                // SAFETY: Updates global NR_GPU_ACTIVE vmstat counter for resident GPU pages.
-                unsafe { asahi_gpu_memstat_add(page_delta) };
+                if page_delta != 0 {
+                    // SAFETY: Updates global NR_GPU_ACTIVE vmstat counter for resident GPU pages.
+                    unsafe { asahi_gpu_memstat_add(page_delta) };
+                }
             }
             Kind::User { commit, mm } => {
                 if held {
@@ -888,10 +890,12 @@ impl Charge {
                     sub(&commit.client.resident, bytes);
                     sub(&commit.ledger.user_resident, bytes);
                 }
-                // SAFETY: Updates global NR_GPU_ACTIVE vmstat counter for resident GPU pages.
-                unsafe { asahi_gpu_memstat_add(page_delta) };
-                if let Some(mm) = mm {
-                    mm.add_rss_counter(RssCounter::Shmem, page_delta);
+                if page_delta != 0 {
+                    // SAFETY: Updates global NR_GPU_ACTIVE vmstat counter for resident GPU pages.
+                    unsafe { asahi_gpu_memstat_add(page_delta) };
+                    if let Some(mm) = mm {
+                        mm.add_rss_counter(RssCounter::Shmem, page_delta);
+                    }
                 }
             }
         }
@@ -946,10 +950,16 @@ impl Charge {
     pub(crate) fn set_held_bytes(&self, bytes: u64) {
         let bytes = bytes.min(self.bytes);
         let before = self.held.swap(bytes, Ordering::AcqRel);
+        let before_pages = before / PAGE_SIZE as u64;
+        let after_pages = bytes / PAGE_SIZE as u64;
         if bytes > before {
-            self.apply(bytes - before, true);
+            let delta = isize::try_from(after_pages.saturating_sub(before_pages))
+                .unwrap_or(isize::MAX);
+            self.apply(bytes - before, delta, true);
         } else if before > bytes {
-            self.apply(before - bytes, false);
+            let delta = isize::try_from(before_pages.saturating_sub(after_pages))
+                .unwrap_or(isize::MAX);
+            self.apply(before - bytes, -delta, false);
         }
     }
 

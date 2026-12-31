@@ -1050,9 +1050,23 @@ impl SharedComputeUmaInner {
             let mut pieces = uma.pieces.lock();
             if self.outstanding() != 0
                 || uma.backed.load(Ordering::Acquire) != super::pools::uma_shrink::FULL_PAGES
+                || self.counter.r64(0).ok() != Some(self.submitted.load(Ordering::Acquire))
+                || !super::slots::uma_seed_intact(&self.pool_state, uma.pool_va, self.seeds)
+                    .unwrap_or(false)
             {
                 return false;
             }
+            if super::slots::reseed_uma_pool(
+                &self.pool_state,
+                &self.page_list,
+                uma.pool_va,
+                super::pools::uma_shrink::BASE_PAGES,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            super::regs::wmb();
             uma.backed
                 .store(super::pools::uma_shrink::BASE_PAGES, Ordering::Release);
             for (dst, src) in detached.iter_mut().zip(pieces.iter_mut()) {
@@ -1095,6 +1109,7 @@ impl SharedComputeUmaInner {
                 uma.pool_va,
                 self.seeds,
             )?;
+            super::regs::wmb();
             for (dst, src) in pieces.iter_mut().zip(fresh.iter_mut()) {
                 *dst = src.take();
             }
@@ -1362,10 +1377,10 @@ const BASE_PB_SLOTS: usize = super::hw::sizes::BASE_PB_SLOTS;
 const EXT_PB_SLOTS: usize = super::hw::sizes::EXT_PB_SLOTS;
 /// Demand-grown contiguous PB heap extensions within the 256 MiB
 /// [`super::hw::client::PB_HEAP_SIZE`] window so steady desktop and single-pass clients stay on
-/// the 16 MiB base heap while multi-pass and heavy 3D workloads expand to 64 MiB (Tier 0),
+/// the 32 MiB base heap while multi-pass and heavy 3D workloads expand to 64 MiB (Tier 0),
 /// 128 MiB (Tier 1), and 256 MiB (Tier 2) without TVB partial-render spills.
 pub(crate) const PB_HEAP_EXT_TIERS: [(u32, u32); 3] = [
-    (128, 512),
+    (256, 512),
     (512, 1024),
     (1024, super::fw::buffer::MAX_BLOCKS),
 ];
@@ -2023,6 +2038,7 @@ impl RenderExtArena {
         live: &Arc<super::vm::LiveToken>,
         slots: core::ops::Range<usize>,
     ) -> Result<Arc<Self>> {
+        let arc_slot = UniqueArc::<Self>::new_uninit(GFP_KERNEL)?;
         let count = slots.len();
         let mut objects = factory.objects(vm);
         let mut passes = KVec::with_capacity(count, GFP_KERNEL)?;
@@ -2046,22 +2062,20 @@ impl RenderExtArena {
             ct_meta_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
         }
         objects.finish_private()?;
-        Ok(Arc::new(
-            Self(crate::cleanup::Deferred::new(RenderExtInner {
-                start: slots.start,
-                passes,
-                tpc_dirty,
-                tilemap_dirty,
-                tilemap_last,
-                tilemap_clean,
-                heap_dirty,
-                ct_meta_dirty,
-                _objects: objects,
-                _bind: bind.clone(),
-                _live: live.clone(),
-            })?),
-            GFP_KERNEL,
-        )?)
+        let deferred = crate::cleanup::Deferred::new(RenderExtInner {
+            start: slots.start,
+            passes,
+            tpc_dirty,
+            tilemap_dirty,
+            tilemap_last,
+            tilemap_clean,
+            heap_dirty,
+            ct_meta_dirty,
+            _objects: objects,
+            _bind: bind.clone(),
+            _live: live.clone(),
+        })?;
+        Ok(arc_slot.write(Self(deferred)).into())
     }
 }
 
@@ -2091,6 +2105,7 @@ impl PoolExtArena {
         hw_slot: usize,
         heap: &Arc<super::object::FwObject>,
     ) -> Result<Arc<Self>> {
+        let arc_slot = UniqueArc::<Self>::new_uninit(GFP_KERNEL)?;
         let mut objects = factory.objects(vm);
         let allocator = super::pools::Allocator::new_at(
             &mut objects,
@@ -2101,15 +2116,13 @@ impl PoolExtArena {
             Placement::Base,
         )?;
         objects.finish_private()?;
-        Ok(Arc::new(
-            Self(crate::cleanup::Deferred::new(PoolExtInner {
-                allocator,
-                _objects: objects,
-                _bind: bind.clone(),
-                _live: live.clone(),
-            })?),
-            GFP_KERNEL,
-        )?)
+        let deferred = crate::cleanup::Deferred::new(PoolExtInner {
+            allocator,
+            _objects: objects,
+            _bind: bind.clone(),
+            _live: live.clone(),
+        })?;
+        Ok(arc_slot.write(Self(deferred)).into())
     }
 }
 
@@ -2138,19 +2151,18 @@ impl PbHeapExtArena {
         start_block: u32,
         blocks: u32,
     ) -> Result<Arc<Self>> {
+        let arc_slot = UniqueArc::<Self>::new_uninit(GFP_KERNEL)?;
         let mut objects = factory.objects(vm);
         let heap = super::pools::alloc_pb_heap_chunk(&mut objects, start_block, blocks)?;
         objects.finish_private()?;
-        Ok(Arc::new(
-            Self(crate::cleanup::Deferred::new(PbHeapExtInner {
-                blocks,
-                _heap: heap,
-                _objects: objects,
-                _bind: bind.clone(),
-                _live: live.clone(),
-            })?),
-            GFP_KERNEL,
-        )?)
+        let deferred = crate::cleanup::Deferred::new(PbHeapExtInner {
+            blocks,
+            _heap: heap,
+            _objects: objects,
+            _bind: bind.clone(),
+            _live: live.clone(),
+        })?;
+        Ok(arc_slot.write(Self(deferred)).into())
     }
 }
 
@@ -2203,6 +2215,7 @@ impl LargePassBuffers {
         vm: &mmu::Vm,
         live: &Arc<super::vm::LiveToken>,
     ) -> Result<Arc<Self>> {
+        let arc_slot = UniqueArc::<Self>::new_uninit(GFP_KERNEL)?;
         let mut objects = factory.objects(vm);
         let mut tpc = KVec::with_capacity(BASE_RENDER_SLOTS, GFP_KERNEL)?;
         let mut tilemap = KVec::with_capacity(BASE_RENDER_SLOTS, GFP_KERNEL)?;
@@ -2234,20 +2247,18 @@ impl LargePassBuffers {
             )?;
         }
         objects.finish_private()?;
-        Ok(Arc::new(
-            Self(crate::cleanup::Deferred::new(LargePassInner {
-                tpc,
-                tilemap,
-                tpc_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
-                tilemap_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
-                tilemap_last: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
-                tilemap_clean: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
-                _objects: objects,
-                _bind: bind.clone(),
-                _live: live.clone(),
-            })?),
-            GFP_KERNEL,
-        )?)
+        let deferred = crate::cleanup::Deferred::new(LargePassInner {
+            tpc,
+            tilemap,
+            tpc_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+            tilemap_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+            tilemap_last: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+            tilemap_clean: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+            _objects: objects,
+            _bind: bind.clone(),
+            _live: live.clone(),
+        })?;
+        Ok(arc_slot.write(Self(deferred)).into())
     }
 }
 
@@ -2869,9 +2880,11 @@ impl Cache {
                                 .with_unharmed_firmware(|fw| {
                                     if active_compute.load(Ordering::Acquire) != 0
                                         || prep_compute.load(Ordering::Acquire) != 0
-                                        || !fw
-                                            .slots
-                                            .detach_idle_compute_uma(uma.uma_slot_idx, uma.id)
+                                        || !fw.slots.detach_idle_compute_uma(
+                                            uma.uma_slot_idx,
+                                            uma.id,
+                                            &uma.uma_lease,
+                                        )
                                     {
                                         return false;
                                     }
@@ -3004,6 +3017,9 @@ impl Cache {
         ready.render_burst = 0;
         ready.has_multipass_demand = false;
         ready.low_depth_since_ns = 0;
+        ready.grow.cancel();
+        ready.grow.gave_back();
+        ready.slot_hold.start();
         if heap_grown {
             ready.heap_hold.start();
         }
@@ -3199,6 +3215,11 @@ impl Cache {
             let mut ready = self.ready.lock();
             if !self.may_grow(vm) || ready.grow.next(ready.backed_tiers()) != Some(tier) {
                 drop(ready);
+                // Drop any discarded tier and flush deferred unmaps outside `ready` before
+                // publishing `grow.stopped()` and waking quarantine waiters on `grow_ended`,
+                // including when a failed build returned `None` after queueing deferred drops.
+                drop(built);
+                crate::cleanup::flush();
                 continue;
             }
             let bytes = match built {
@@ -3213,6 +3234,11 @@ impl Cache {
                     bytes
                 }
                 None => {
+                    drop(ready);
+                    // Ensure any deferred unmaps queued during a failed build complete outside
+                    // `ready` before recording refusal or waking quarantine waiters.
+                    crate::cleanup::flush();
+                    let mut ready = self.ready.lock();
                     ready.grow.refused(super::engine::now_ns());
                     continue;
                 }
@@ -3342,16 +3368,6 @@ impl Cache {
             // Never held by publication, completion, recovery or standby waits, so close() and
             // SUBMITs never block. A held render waits for it (add_late_pb): no GPU wait under it.
             let mut ready = self.ready.lock();
-            // After a hang the VM may need the tier being built to render at all: end that, and
-            // build the tier here.
-            while render
-                && ready.grow.running()
-                && quarantine_required_render_slots(hints.quarantined_render_mask)
-                    > BASE_RENDER_SLOTS
-            {
-                ready.grow.cancel();
-                self.grow_ended.wait(&mut ready);
-            }
             if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
                 return Err(EIO);
             }
@@ -3422,21 +3438,31 @@ impl Cache {
                     Some(_) => {}
                 }
             }
+            if compute {
+                // Enter before any `ready` drop for `cleanup::flush()` so idle shrink cannot
+                // reclaim the regrown `compute_uma` or newly allocated `compute_ext` mid-prepare.
+                _compute_prep = Some(ComputePrepGuard::enter(self));
+            }
             if compute && !compute_scs && ready.compute_ext.is_none() {
                 let units = super::params::compute_units();
                 if units > BASE_COMPUTE_UNITS {
                     // SAFETY: ktime_get has no preconditions.
                     let now = unsafe { kernel::bindings::ktime_get() } as u64;
-                    let state = &mut *ready;
-                    if should_expand_compute_ext(
-                        &mut state.last_compute_ns,
-                        &mut state.burst,
-                        now,
-                        computes,
-                        hints.expand_compute_ext,
-                    ) {
+                    let expand = {
+                        let state = &mut *ready;
+                        should_expand_compute_ext(
+                            &mut state.last_compute_ns,
+                            &mut state.burst,
+                            now,
+                            computes,
+                            hints.expand_compute_ext,
+                        )
+                    };
+                    if expand {
                         // Best effort: without them the VM keeps the base compute units.
-                        state.compute_ext = ComputeUnitSet::new(
+                        // Flush pending deferred unmaps once outside `ready` if a just-released
+                        // extension still holds the fixed VA range.
+                        match ComputeUnitSet::new(
                             &self.factory,
                             &self.bind,
                             &vm.vm,
@@ -3444,13 +3470,52 @@ impl Cache {
                             BASE_COMPUTE_UNITS..units,
                             Placement::Base,
                             true,
-                        )
-                        .ok();
+                        ) {
+                            Ok(v) => ready.compute_ext = Some(v),
+                            Err(e) if e == ENOSPC => {
+                                drop(ready);
+                                crate::cleanup::flush();
+                                ready = self.ready.lock();
+                                if vm.status.get() != 0
+                                    || vm.vm.is_closed()
+                                    || self.closed.load(Ordering::Acquire)
+                                {
+                                    return Err(EIO);
+                                }
+                                if ready.compute_ext.is_none() {
+                                    ready.compute_ext = ComputeUnitSet::new(
+                                        &self.factory,
+                                        &self.bind,
+                                        &vm.vm,
+                                        &self.live,
+                                        BASE_COMPUTE_UNITS..units,
+                                        Placement::Base,
+                                        true,
+                                    )
+                                    .ok();
+                                }
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
             }
-            if compute {
-                _compute_prep = Some(ComputePrepGuard::enter(self));
+            let quarantine_min_slots =
+                quarantine_required_render_slots(hints.quarantined_render_mask);
+            // After a hang the VM may need the tier being built to render at all: end that
+            // (after any compute cleanup flush above) before checking or allocating render
+            // and large-pass buffers so no unlock occurs between `large_passes` setup and
+            // cloning into `Prepared`.
+            while render
+                && ready.grow.running()
+                && quarantine_required_render_slots(hints.quarantined_render_mask)
+                    > BASE_RENDER_SLOTS
+            {
+                ready.grow.cancel();
+                self.grow_ended.wait(&mut ready);
+            }
+            if vm.status.get() != 0 || vm.vm.is_closed() || self.closed.load(Ordering::Acquire) {
+                return Err(EIO);
             }
             if render && ready.render.is_none() {
                 let start = hints.next_pb_slot.fetch_add(1, Ordering::Relaxed) as usize;
@@ -3468,12 +3533,38 @@ impl Cache {
                 }
             }
             if render && needs_large_pass && ready.large_passes.is_none() {
-                ready.large_passes = Some(LargePassBuffers::new(
+                match LargePassBuffers::new(
                     &self.factory,
                     &self.bind,
                     &vm.vm,
                     &self.live,
-                )?);
+                ) {
+                    Ok(v) => ready.large_passes = Some(v),
+                    Err(e) if e == ENOSPC => {
+                        // A just-released `Deferred<LargePassInner>` may still be queued on
+                        // `aurora-ts-cleanup`, holding the canonical TPC/tilemap VAs. Drop
+                        // `ready` before flushing so unrelated deferred drops cannot stall
+                        // behind this lock, then reacquire and revalidate VM/cache state.
+                        drop(ready);
+                        crate::cleanup::flush();
+                        ready = self.ready.lock();
+                        if vm.status.get() != 0
+                            || vm.vm.is_closed()
+                            || self.closed.load(Ordering::Acquire)
+                        {
+                            return Err(EIO);
+                        }
+                        if ready.large_passes.is_none() {
+                            ready.large_passes = Some(LargePassBuffers::new(
+                                &self.factory,
+                                &self.bind,
+                                &vm.vm,
+                                &self.live,
+                            )?);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if render_scs {
                 ready.render.as_ref().ok_or(EINVAL)?.ensure_scs(
@@ -3506,7 +3597,9 @@ impl Cache {
                         ready.low_depth_since_ns = now_mono;
                     } else if now_mono.saturating_sub(ready.low_depth_since_ns)
                         >= LOW_DEPTH_DECAY_NS
+                        && self.preparing_renders.load(Ordering::Acquire) == 0
                         && !self.renders_unpublished()
+                        && quarantine_min_slots <= BASE_RENDER_SLOTS
                     {
                         let base_blocks = ready.base_heap_blocks();
                         self.decay_active_excess_ext(&mut ready, vm, &self.shared, base_blocks);
@@ -3521,8 +3614,6 @@ impl Cache {
                 );
                 ready.slot_hold.note_renders(render_count, idle);
                 ready.heap_hold.note_renders(render_count, idle);
-                let quarantine_min_slots =
-                    quarantine_required_render_slots(hints.quarantined_render_mask);
                 let current_slots = BASE_RENDER_SLOTS
                     + ready
                         .render_ext
@@ -3535,31 +3626,34 @@ impl Cache {
                 if current_slots < super::hw::sizes::RENDER_SLOTS {
                     // SAFETY: ktime_get has no preconditions.
                     let now = unsafe { kernel::bindings::ktime_get() } as u64;
-                    let state = &mut *ready;
-                    let (target, single_target) = target_render_slots_for(
-                        &mut state.last_render_ns,
-                        &mut state.render_burst,
-                        now,
-                        render_count as usize,
-                        active_passes,
-                        hints.quarantined_render_mask,
-                        current_slots,
-                        state.single_vm_render_slots,
-                        active_vms,
-                    );
-                    state.single_vm_render_slots = state.single_vm_render_slots.max(single_target);
+                    let (target, single_target) = {
+                        let state = &mut *ready;
+                        target_render_slots_for(
+                            &mut state.last_render_ns,
+                            &mut state.render_burst,
+                            now,
+                            render_count as usize,
+                            active_passes,
+                            hints.quarantined_render_mask,
+                            current_slots,
+                            state.single_vm_render_slots,
+                            active_vms,
+                        )
+                    };
+                    ready.single_vm_render_slots = ready.single_vm_render_slots.max(single_target);
+                    let mut flushed_quarantine_ext = false;
                     for (idx, &(start, end)) in EXT_RENDER_TIERS.iter().enumerate() {
                         if start >= target {
                             break;
                         }
                         let required_for_quarantine = start < quarantine_min_slots;
-                        if state.slot_hold.active() && !required_for_quarantine {
+                        if ready.slot_hold.active() && !required_for_quarantine {
                             break;
                         }
-                        if state.render_ext[idx].is_none() {
-                            if state.grow.background() && !required_for_quarantine {
+                        if ready.render_ext[idx].is_none() {
+                            if ready.grow.background() && !required_for_quarantine {
                                 let tiers = EXT_RENDER_TIERS.iter().filter(|t| t.0 < target);
-                                state.grow.want(idle_ext::SLOTS, tiers.count());
+                                ready.grow.want(idle_ext::SLOTS, tiers.count());
                                 break;
                             }
                             if !required_for_quarantine
@@ -3567,20 +3661,60 @@ impl Cache {
                             {
                                 break;
                             }
-                            // Best effort: stop on allocation failure, keeping lower tiers.
-                            state.render_ext[idx] = RenderExtArena::new(
+                            // Best effort for optional tiers; for quarantine-required tiers,
+                            // preserve `ENOSPC` and perform one bounded recovery (drop `ready`,
+                            // flush deferred unmaps, reacquire and revalidate VM/cache/`large_passes`,
+                            // then retry once) so a recently released fixed VA range cannot
+                            // strand quarantine recovery.
+                            match RenderExtArena::new(
                                 &self.factory,
                                 &self.bind,
                                 &vm.vm,
                                 &self.live,
                                 start..end,
-                            )
-                            .ok();
-                            if state.render_ext[idx].is_none() {
-                                break;
+                            ) {
+                                Ok(arena) => ready.render_ext[idx] = Some(arena),
+                                Err(e)
+                                    if e == ENOSPC
+                                        && required_for_quarantine
+                                        && !flushed_quarantine_ext =>
+                                {
+                                    flushed_quarantine_ext = true;
+                                    drop(ready);
+                                    crate::cleanup::flush();
+                                    ready = self.ready.lock();
+                                    if vm.status.get() != 0
+                                        || vm.vm.is_closed()
+                                        || self.closed.load(Ordering::Acquire)
+                                    {
+                                        return Err(EIO);
+                                    }
+                                    if needs_large_pass && ready.large_passes.is_none() {
+                                        ready.large_passes = Some(LargePassBuffers::new(
+                                            &self.factory,
+                                            &self.bind,
+                                            &vm.vm,
+                                            &self.live,
+                                        )?);
+                                    }
+                                    if ready.render_ext[idx].is_none() {
+                                        ready.render_ext[idx] = RenderExtArena::new(
+                                            &self.factory,
+                                            &self.bind,
+                                            &vm.vm,
+                                            &self.live,
+                                            start..end,
+                                        )
+                                        .ok();
+                                    }
+                                    if ready.render_ext[idx].is_none() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
                             }
                         }
-                        state.render_tiers = state.render_tiers.max(idx + 1);
+                        ready.render_tiers = ready.render_tiers.max(idx + 1);
                     }
                 }
                 if let Some(base) = ready.render.as_ref() {
@@ -4174,6 +4308,26 @@ impl Prepared {
             }
         }
         Ok((&pass.tpc, &pass.tilemap))
+    }
+    /// Bitmask of backed render pass slots (`0..RENDER_SLOTS.min(64)`) whose TPC and tilemap
+    /// capacities satisfy `geometry`.
+    pub(crate) fn render_compatible_mask(&self, geometry: &super::encode::Geometry) -> Result<u64> {
+        let n = self
+            .render_passes()?
+            .min(super::hw::sizes::RENDER_SLOTS)
+            .min(64);
+        let mut compatible = 0u64;
+        for k in 0..n {
+            if let Ok((tpc, tilemap)) = self.render_pass_tpc_tilemap(k) {
+                if geometry
+                    .validate_capacity(tpc.size as u64, tilemap.size as u64)
+                    .is_ok()
+                {
+                    compatible |= 1u64 << k;
+                }
+            }
+        }
+        Ok(compatible)
     }
     /// The dirty high-water marks and clean prefix trackers for pass slot `k`.
     pub(crate) fn render_pass_dirty(&self, k: usize) -> Result<PassDirty<'_>> {

@@ -30,10 +30,23 @@ wait = item(prepare, 'while render')
 assert 'quarantine_required_render_slots(' in wait, 'only a VM short of slots may wait'
 assert 'ready.grow.cancel();' in wait
 assert prepare.count('grow_ended.wait') == 1
+assert (
+    prepare.index('self.grow_ended.wait(&mut ready);')
+    < prepare.index('if render && needs_large_pass && ready.large_passes.is_none()')
+), 'grow_ended.wait must complete before large_passes setup so idle shrink cannot reclaim it'
 for new in ('RenderExtArena::new(', 'PbHeapExtArena::new('):
     before = prepare[:prepare.index(new)]
     assert 'grow.background()' in before[before.rindex('.is_none() {'):], \
         new + ' a VM that gave memory back must not build it in SUBMIT'
+
+# R4-07: Verify outer Arc storage is pre-allocated before Deferred in RenderExtArena/PbHeapExtArena,
+# and synchronous quarantine-required tier allocation preserves ENOSPC for one bounded flush+retry.
+for arena in ('impl RenderExtArena {', 'impl PbHeapExtArena {', 'impl LargePassBuffers {'):
+    body = item(resources, arena)
+    assert body.index('UniqueArc::<Self>::new_uninit(GFP_KERNEL)?') < body.index('Deferred::new('), \
+        f'{arena} must allocate outer Arc storage before wrapping mapped objects in Deferred'
+assert 'e == ENOSPC' in prepare and 'required_for_quarantine' in prepare and '!flushed_quarantine_ext' in prepare, \
+    'Cache::prepare must preserve ENOSPC on quarantine-required tier allocation and retry after cleanup::flush()'
 
 source = r'''
 #![allow(dead_code)]
@@ -42,7 +55,7 @@ use std::sync::{Arc, MutexGuard};
 
 pub const GFP_KERNEL: u32 = 0;
 const EXT_RENDER_TIERS: [(usize, usize); 4] = [(2, 8), (8, 18), (18, 32), (32, 48)];
-const PB_HEAP_EXT_TIERS: [(u32, u32); 3] = [(128, 512), (512, 1024), (1024, 2048)];
+const PB_HEAP_EXT_TIERS: [(u32, u32); 3] = [(256, 512), (512, 1024), (1024, 2048)];
 const fn render_ext_tier_bytes(slots: usize) -> (u64, u64) { (slots as u64, 0) }
 const fn pb_heap_ext_tier_bytes(blocks: u32) -> (u64, u64) { (blocks as u64, 0) }
 
@@ -56,6 +69,48 @@ mod pools {
     pub mod uma_shrink { pub const IDLE_SHRINK_MS: u32 = 5000; }
 }
 mod engine { pub fn now_ns() -> u64 { 1 } }
+mod cleanup {
+    use std::cell::RefCell;
+    thread_local! {
+        static QUEUE: RefCell<Vec<Box<dyn FnOnce()>>> = RefCell::new(Vec::new());
+        static FLUSHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static ON_FLUSH: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+    pub fn reset() {
+        QUEUE.with(|q| q.borrow_mut().clear());
+        FLUSHES.with(|f| f.set(0));
+        ON_FLUSH.with(|h| *h.borrow_mut() = None);
+    }
+    pub fn defer(f: impl FnOnce() + 'static) {
+        QUEUE.with(|q| q.borrow_mut().push(Box::new(f)));
+    }
+    pub fn pending() -> usize {
+        QUEUE.with(|q| q.borrow().len())
+    }
+    pub fn flushes() -> u32 {
+        FLUSHES.with(|f| f.get())
+    }
+    pub fn on_flush(f: impl FnMut() + 'static) {
+        ON_FLUSH.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+    pub fn flush() {
+        FLUSHES.with(|f| f.set(f.get() + 1));
+        ON_FLUSH.with(|h| {
+            if let Some(cb) = h.borrow_mut().as_mut() {
+                cb();
+            }
+        });
+        loop {
+            let items = QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+            if items.is_empty() {
+                break;
+            }
+            for item in items {
+                item();
+            }
+        }
+    }
+}
 // The extracted code names its siblings through `super`.
 mod resources {
 use super::*;
@@ -65,16 +120,53 @@ impl<T> Mutex<T> {
     fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
     fn is_free(&self) -> bool { self.0.try_lock().is_ok() }
 }
-struct CondVar(AtomicU32);
-impl CondVar { fn notify_all(&self) { self.0.fetch_add(1, Ordering::Relaxed); } }
+struct CondVar {
+    notified: AtomicU32,
+    on_notify: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
+}
+impl CondVar {
+    fn new() -> Self {
+        Self { notified: AtomicU32::new(0), on_notify: std::sync::Mutex::new(None) }
+    }
+    fn notify_all(&self) {
+        self.notified.fetch_add(1, Ordering::Relaxed);
+        if let Some(cb) = self.on_notify.lock().unwrap().as_mut() {
+            cb();
+        }
+    }
+    fn count(&self) -> u32 { self.notified.load(Ordering::Relaxed) }
+}
 
-/// Counts what is alive of it.
-struct Alive(Arc<AtomicI32>);
-impl Alive { fn new(n: &Arc<AtomicI32>) -> Self { n.fetch_add(1, Ordering::Relaxed); Self(n.clone()) } }
-impl Drop for Alive { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); } }
+/// Tracks fixed-VA occupancy released only when deferred cleanup runs (`cleanup::flush()`).
+struct Alive {
+    count: Arc<AtomicI32>,
+    fixed_va: Arc<AtomicU32>,
+    bit: u32,
+}
+impl Alive {
+    fn new(count: &Arc<AtomicI32>, fixed_va: &Arc<AtomicU32>, bit: u32) -> Result<Self, ()> {
+        let prev = fixed_va.fetch_or(bit, Ordering::AcqRel);
+        if prev & bit != 0 {
+            return Err(());
+        }
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { count: count.clone(), fixed_va: fixed_va.clone(), bit })
+    }
+}
+impl Drop for Alive {
+    fn drop(&mut self) {
+        let count = self.count.clone();
+        let fixed_va = self.fixed_va.clone();
+        let bit = self.bit;
+        crate::cleanup::defer(move || {
+            fixed_va.fetch_and(!bit, Ordering::AcqRel);
+            count.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+}
 
 struct PoolSet;
-impl PoolSet { fn heap_blocks(&self) -> u32 { 128 } }
+impl PoolSet { fn heap_blocks(&self) -> u32 { 256 } }
 struct RenderArena { pools: PoolSet }
 struct RenderExtArena { passes: Vec<()>, _alive: Alive }
 struct PbHeapExtArena { blocks: u32, _alive: Alive }
@@ -115,6 +207,7 @@ struct Cache {
     grow_ended: CondVar,
     shared: Arc<Shared>,
     alive: Arc<AtomicI32>,
+    fixed_va: Arc<AtomicU32>,
     during: std::sync::Mutex<Option<During>>,
     built: std::sync::Mutex<Vec<(usize, usize)>>,
 }
@@ -123,9 +216,14 @@ impl Cache {
     __START__
     __GROW__
 
+    fn tier_va_bit(tier: (usize, usize)) -> u32 {
+        let shift = if tier.0 == idle_ext::SLOTS { tier.1 } else { 8 + tier.1 };
+        1u32 << shift
+    }
+
     fn build_ext(&self, vm: &VmState, tier: (usize, usize), base: u32) -> Option<GrownTier> {
         assert!(self.ready.is_free(), "the VM's lock must not be held while a tier is built");
-        assert_eq!(base, 128);
+        assert_eq!(base, 256);
         self.built.lock().unwrap().push(tier);
         let during = self.during.lock().unwrap().take();
         if let Some(mut during) = during {
@@ -133,7 +231,7 @@ impl Cache {
             *self.during.lock().unwrap() = Some(during);
             if !ok { return None; }
         }
-        let alive = Alive::new(&self.alive);
+        let alive = Alive::new(&self.alive, &self.fixed_va, Self::tier_va_bit(tier)).ok()?;
         Some(if tier.0 == idle_ext::SLOTS {
             let (start, end) = EXT_RENDER_TIERS[tier.1];
             GrownTier::Slots(Arc::new(RenderExtArena { passes: vec![(); end - start], _alive: alive }))
@@ -164,6 +262,7 @@ impl Cache {
 
 /// A VM that gave its grown memory back.
 fn setup() -> (Arc<Cache>, Arc<VmState>) {
+    crate::cleanup::reset();
     let mut grow = idle_ext::Grow::default();
     grow.gave_back();
     let cache = Arc::new(Cache {
@@ -174,7 +273,7 @@ fn setup() -> (Arc<Cache>, Arc<VmState>) {
             grow,
         })),
         closed: AtomicBool::new(false),
-        grow_ended: CondVar(AtomicU32::new(0)),
+        grow_ended: CondVar::new(),
         shared: Arc::new(Shared {
             crashed: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
@@ -182,6 +281,7 @@ fn setup() -> (Arc<Cache>, Arc<VmState>) {
             armed: AtomicU32::new(0),
         }),
         alive: Arc::new(AtomicI32::new(0)),
+        fixed_va: Arc::new(AtomicU32::new(0)),
         during: std::sync::Mutex::new(None),
         built: std::sync::Mutex::new(Vec::new()),
     });
@@ -204,7 +304,7 @@ fn a_submit_only_starts_the_worker() {
     assert_eq!(cache.backed(), [3, 1]);
     assert_eq!(*cache.built.lock().unwrap(), [(S, 0), (S, 1), (S, 2), (H, 0)]);
     assert!(!cache.running());
-    assert_eq!(cache.grow_ended.0.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.grow_ended.count(), 1);
     assert_eq!(cache.shared.armed.load(Ordering::Relaxed), 1, "idle release must look again");
     cache.submit(&vm, 4, 3, 1);
     assert_eq!(cache.shared.grow_wq.len(), 0, "the VM has all it wants");
@@ -240,7 +340,7 @@ fn ended_by(end: fn(&Cache, &VmState)) -> (Arc<Cache>, Arc<VmState>) {
     assert_eq!(cache.backed(), [1, 0], "a tier no longer wanted is not kept");
     assert_eq!(cache.alive(), 1, "and goes");
     assert!(!cache.running());
-    assert_eq!(cache.grow_ended.0.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.grow_ended.count(), 1);
     (cache, vm)
 }
 
@@ -290,6 +390,137 @@ fn a_hang_gets_the_tiers_to_build_in_the_submit() {
     // prepare() cancels and waits until the worker ended.
     let (cache, _) = ended_by(|cache, _| cache.ready.lock().grow.cancel());
     assert!(!cache.running());
+}
+
+#[test]
+fn cancelled_growth_flushes_deferred_unmaps_before_waking_waiters() {
+    // R3-04: Background worker finishes building tier (S, 1) while quarantine-driven prepare()
+    // cancels growth. Discarded RenderExtArena's Deferred unmap must be flushed outside `ready`
+    // BEFORE grow.stopped() / grow_ended.notify_all() so the woken quarantine waiter can
+    // immediately allocate tier (S, 1) at the same fixed VA range without hitting ENOSPC.
+    let (cache, vm) = setup();
+    let cache_flush = cache.clone();
+    crate::cleanup::on_flush(move || {
+        assert!(cache_flush.ready.is_free(), "cleanup::flush() must run outside `ready`");
+    });
+    let cache_wake = cache.clone();
+    let tier1_bit = Cache::tier_va_bit((S, 1));
+    let reused_on_wake = Arc::new(AtomicBool::new(false));
+    let reused_flag = reused_on_wake.clone();
+    *cache.grow_ended.on_notify.lock().unwrap() = Some(Box::new(move || {
+        assert!(!cache_wake.running(), "grow must already be stopped at notify_all");
+        assert_eq!(
+            crate::cleanup::pending(),
+            0,
+            "deferred unmap of cancelled tier must finish before grow_ended wakes waiters"
+        );
+        assert_eq!(
+            cache_wake.fixed_va.load(Ordering::Acquire) & tier1_bit,
+            0,
+            "tier (S, 1) fixed VA range must already be unmapped on wakeup"
+        );
+        // Immediate synchronous allocation at the same fixed VA range must succeed (no ENOSPC).
+        let fresh = Alive::new(&cache_wake.alive, &cache_wake.fixed_va, tier1_bit)
+            .expect("immediate reuse of cancelled tier fixed VA must not hit ENOSPC");
+        reused_flag.store(true, Ordering::Release);
+        drop(fresh);
+    }));
+    cache.during(move |cache, _, tier| {
+        if tier == (S, 1) {
+            cache.ready.lock().grow.cancel();
+        }
+        true
+    });
+    cache.submit(&vm, 1, 3, 0);
+    cache.shared.grow_wq.run();
+    assert!(reused_on_wake.load(Ordering::Acquire));
+    assert_eq!(crate::cleanup::flushes(), 1, "cancelled built tier must trigger cleanup::flush()");
+    assert_eq!(cache.backed(), [1, 0]);
+    crate::cleanup::flush();
+    assert_eq!(cache.alive(), 1, "only kept tier (S, 0) remains mapped");
+}
+
+#[test]
+fn failed_outer_arc_alloc_after_deferred_flushes_before_waking_waiters() {
+    // R4-07: Even if a tier build maps fixed VA and wraps it in Deferred, then fails outer
+    // allocation and returns None (either under cancellation or ordinary refusal), grow_ext()
+    // must flush deferred unmaps outside `ready` BEFORE grow.stopped() / grow_ended.notify_all()
+    // so immediate synchronous quarantine allocation at the same fixed VA range never hits ENOSPC.
+    for cancel_during_fail in [false, true] {
+        let (cache, vm) = setup();
+        let cache_flush = cache.clone();
+        crate::cleanup::on_flush(move || {
+            assert!(cache_flush.ready.is_free(), "cleanup::flush() must run outside `ready`");
+        });
+        let cache_wake = cache.clone();
+        let tier1_bit = Cache::tier_va_bit((S, 1));
+        let reused_on_wake = Arc::new(AtomicBool::new(false));
+        let reused_flag = reused_on_wake.clone();
+        *cache.grow_ended.on_notify.lock().unwrap() = Some(Box::new(move || {
+            assert!(!cache_wake.running(), "grow must already be stopped at notify_all");
+            assert_eq!(
+                crate::cleanup::pending(),
+                0,
+                "deferred unmap from failed build must flush before grow_ended wakes waiters"
+            );
+            assert_eq!(
+                cache_wake.fixed_va.load(Ordering::Acquire) & tier1_bit,
+                0,
+                "tier (S, 1) fixed VA range must be free on wakeup"
+            );
+            let fresh = Alive::new(&cache_wake.alive, &cache_wake.fixed_va, tier1_bit)
+                .expect("immediate synchronous quarantine alloc must not hit ENOSPC");
+            reused_flag.store(true, Ordering::Release);
+            drop(fresh);
+        }));
+        cache.during(move |cache, _, tier| {
+            if tier == (S, 1) {
+                // Simulate mapping + Deferred creation followed by outer Arc::new() OOM:
+                // dropping `mapped` enqueues a deferred unmap while build_ext returns None.
+                let mapped = Alive::new(&cache.alive, &cache.fixed_va, tier1_bit)
+                    .expect("tier (S, 1) VA initially free");
+                drop(mapped);
+                assert_eq!(crate::cleanup::pending(), 1, "deferred unmap queued on outer OOM");
+                assert_ne!(cache.fixed_va.load(Ordering::Acquire) & tier1_bit, 0);
+                if cancel_during_fail {
+                    cache.ready.lock().grow.cancel();
+                }
+                return false;
+            }
+            true
+        });
+        cache.submit(&vm, 1, 3, 0);
+        cache.shared.grow_wq.run();
+        assert!(reused_on_wake.load(Ordering::Acquire));
+        assert!(crate::cleanup::flushes() >= 1, "failed build must trigger cleanup::flush()");
+        assert_eq!(cache.backed(), [1, 0]);
+        crate::cleanup::flush();
+        assert_eq!(cache.alive(), 1);
+    }
+}
+
+#[test]
+fn quarantine_enospc_recovery_flushes_and_retries_once() {
+    // R4-07: Exercise the synchronous quarantine-required tier ENOSPC recovery contract:
+    // a stale deferred unmap holds tier (S, 0)'s fixed VA -> first map hits ENOSPC ->
+    // drop `ready`, cleanup::flush(), reacquire `ready`, retry once -> succeeds!
+    let (cache, _vm) = setup();
+    let tier0_bit = Cache::tier_va_bit((S, 0));
+    let stale = Alive::new(&cache.alive, &cache.fixed_va, tier0_bit).unwrap();
+    drop(stale);
+    assert_eq!(crate::cleanup::pending(), 1);
+    let mut ready = cache.ready.lock();
+    assert!(Alive::new(&cache.alive, &cache.fixed_va, tier0_bit).is_err(), "ENOSPC before flush");
+    drop(ready);
+    assert!(cache.ready.is_free());
+    crate::cleanup::flush();
+    ready = cache.ready.lock();
+    let recovered = Alive::new(&cache.alive, &cache.fixed_va, tier0_bit)
+        .expect("retry after cleanup::flush() must succeed");
+    drop(ready);
+    drop(recovered);
+    crate::cleanup::flush();
+    assert_eq!(cache.alive(), 0);
 }
 
 #[test]

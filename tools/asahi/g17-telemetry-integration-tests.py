@@ -714,7 +714,12 @@ static int registered, removed, created, fail_file, fail_notifier, suspend_calls
 static int register_pm_notifier(struct notifier_block *nb) { (void)nb; if(fail_notifier)return -12; registered++; return 0; }
 static int unregister_pm_notifier(struct notifier_block *nb) { (void)nb; removed++; return 0; }
 static int device_create_file(struct device *dev,struct device_attribute *attr) { (void)dev;(void)attr; return ++created==fail_file?-12:0; }
-static void device_remove_file(struct device *dev,struct device_attribute *attr) { (void)dev;(void)attr; }
+static struct device_attribute dev_attr_idle_off_delay_ms, dev_attr_idle_off_delay_mode;
+static int removed_ms, removed_mode;
+static void device_remove_file(struct device *dev,struct device_attribute *attr) {
+    if (attr==&dev_attr_idle_off_delay_ms) removed_ms++;
+    if (attr==&dev_attr_idle_off_delay_mode) removed_mode++;
+}
 static int emit(char *buf,size_t size,const char *fmt,...) {
     va_list ap;va_start(ap,fmt);int n=vsnprintf(buf,size,fmt,ap);va_end(ap);return n<(int)size?n:(int)size-1;
 }
@@ -725,7 +730,7 @@ static ssize_t gpu_memory_show(struct device *dev,struct device_attribute *attr,
 static u32 *asahi_idle_word;
 #define ASAHI_IDLE_USER_OVERRIDE_BIT (1U << 31)
 #define ASAHI_IDLE_MS_MASK (~ASAHI_IDLE_USER_OVERRIDE_BIT)
-static struct device_attribute dev_attr_idle_off_delay_ms;
+static u32 asahi_idle_default;
 '''
 C_TESTS = r'''
 static struct asahi_qualified_stats current;
@@ -834,7 +839,16 @@ int main(void) {
     asahi_stats_pm_notify(&registered_stats->pm_notifier,PM_SUSPEND_PREPARE,NULL);
     asahi_stats_pm_notify(&registered_stats->pm_notifier,PM_POST_SUSPEND,NULL);
     assert(suspend_calls==11);
+    u32 idle=ASAHI_IDLE_USER_OVERRIDE_BIT|20;
+    fail_file=created+2;
+    assert(asahi_sysfs_register_idle(&dev,&idle)==-ENOMEM);
+    assert(!asahi_idle_word && removed_ms==1 && removed_mode==0);
+    fail_file=0;
+    assert(!asahi_sysfs_register_idle(&dev,&idle));
+    assert(asahi_idle_word==&idle && idle==20 && asahi_idle_default==20);
+    idle=ASAHI_IDLE_USER_OVERRIDE_BIT|12;
     asahi_sysfs_unregister(&dev,handle);
+    assert(!asahi_idle_word && idle==12 && removed_ms==2 && removed_mode==1);
     assert(removed==1);
     struct asahi_gpu_memory limits={.limit=536870912,.client_limit=536870912};
     assert(!asahi_sysfs_register(&dev,&snap,1,&limits,&handle,NULL,NULL,NULL));
@@ -972,7 +986,8 @@ fn write_power(_: &super::Firmware, f:&mut kernel::fmt::Formatter<'_>)->kernel::
     for signature in ['static const char *asahi_stats_quality', 'static ssize_t agx_qualified_stats_show',
                       'static int asahi_stats_pm_notify', 'static ssize_t agx_stats_show',
                       'static ssize_t gpu_mem_limit_pct_show', 'static ssize_t gpu_mem_limit_pct_store',
-                      'int asahi_sysfs_register(', 'void asahi_sysfs_unregister(']:
+                      'int asahi_sysfs_register(', 'int asahi_sysfs_register_idle(',
+                      'void asahi_sysfs_unregister(']:
         pieces.append(item(source, signature))
     pieces.append(C_TESTS)
     (work / 'formatter.c').write_text('\n'.join(pieces))

@@ -460,7 +460,7 @@ impl Rtkit {
         to_result(unsafe { bindings::apple_rtkit_start_ep(self.rtk, endpoint) })
     }
 
-    /// Sends a message without waiting.
+    /// Sends a message, waiting for mailbox TX FIFO space if full.
     pub(crate) fn send(&mut self, endpoint: u8, message: u64) -> Result {
         // SAFETY: `rtk` is live by the type invariant.
         to_result(unsafe {
@@ -471,6 +471,14 @@ impl Rtkit {
                 core::ptr::null_mut(),
                 false,
             )
+        })
+    }
+
+    /// Attempts one non-blocking mailbox send without waiting or sleeping.
+    pub(crate) fn send_nowait(&mut self, endpoint: u8, message: u64) -> Result {
+        // SAFETY: `rtk` is live by the type invariant.
+        to_result(unsafe {
+            bindings::apple_rtkit_send_message_nowait(self.rtk, endpoint, message)
         })
     }
 }
@@ -612,6 +620,12 @@ impl Session {
         self.adt.layout.idle_power_off
     }
 
+    /// Whether this layout exposes a firmware-maintained PPL handoff powered byte that
+    /// conclusively distinguishes idle power-down from transient PMGR auto-PM lock contention.
+    pub(crate) fn has_handoff_powered(&self) -> bool {
+        self.handoff.is_some() && self.adt.layout.powered.is_some()
+    }
+
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
     pub(crate) fn engine_state(&self) -> Result<Option<regs::EngineState>> {
         self.while_powered(regs::Regs::engine_state)
@@ -653,6 +667,11 @@ impl Session {
     /// Sends a mailbox message.
     pub(crate) fn send(&mut self, endpoint: u8, message: u64) -> Result {
         self.rtkit.send(endpoint, message)
+    }
+
+    /// Attempts one non-blocking mailbox send without waiting or sleeping.
+    pub(crate) fn send_nowait(&mut self, endpoint: u8, message: u64) -> Result {
+        self.rtkit.send_nowait(endpoint, message)
     }
 
     /// Rings a submit channel's doorbell: EP 0x21 `0x0083 << 48 | channel`.

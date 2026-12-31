@@ -490,6 +490,8 @@ impl Shared {
         if self.crashed.load(Ordering::Acquire)
             || fw.recovery.failed().is_some()
             || fw.slots.quarantined_render_mask() != 0
+            || fw.slots.quarantined_compute_mask() != 0
+            || fw.slots.quarantined_compute_uma_mask() != 0
             || fw.pools.quarantined_mask() != 0
         {
             return None;

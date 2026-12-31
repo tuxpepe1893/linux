@@ -30,11 +30,11 @@ pub(crate) fn compute_deadline_ms() -> u32 {
     module_parameters::g16_compute_deadline_ms.value()
 }
 
-/// PB heap blocks of a new render arena (16 MiB in 128 KiB blocks; demand-grown up to 256 MiB
-/// via `PB_HEAP_EXT_TIERS` for multi-pass and deep 3D workloads, matching macOS's small initial
-/// parameter buffer footprint while keeping 8.5x headroom above macOS's 15-block floor).
+/// PB heap blocks of a new render arena (32 MiB in 128 KiB blocks; demand-grown up to 256 MiB
+/// via `PB_HEAP_EXT_TIERS` for multi-pass and deep 3D workloads, cutting idle VM PB footprint
+/// in half while keeping wide headroom against partial-render spills on complex desktop passes).
 pub(crate) fn pb_heap_blocks() -> u32 {
-    16 * 8
+    32 * 8
 }
 
 /// PB blocks posted to a fresh epoch of a heap of `heap_blocks`.

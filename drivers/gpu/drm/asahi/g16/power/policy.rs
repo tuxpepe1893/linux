@@ -183,6 +183,9 @@ impl IdleHold {
             }
             self.last_drain_ns = Some(now.max(1));
         }
+        if self.active && self.idle_since.is_none() {
+            self.idle_since = Some(now.max(1));
+        }
     }
 
     /// Evaluates whether the host hold should be asserted, kept, or released.
@@ -1928,11 +1931,11 @@ mod tests {
             now += 500_000;
         }
         assert!(hold.holding());
-        // Idle countdown: 40 ms hold before releasing back to 2 ms firmware idle.
-        let drain_at = now;
+        // Idle countdown starts at note_idle() (500 us ago), not doubled on the next step().
+        let drain_at = now - 500_000;
         assert_eq!(
-            hold.step(drain_at, false, 2, false),
-            IdleHoldAction::Recheck(40_000_000)
+            hold.step(now, false, 2, false),
+            IdleHoldAction::Recheck(39_500_000)
         );
         assert_eq!(
             hold.recheck_ns(drain_at + 10_000_000, 2, false),

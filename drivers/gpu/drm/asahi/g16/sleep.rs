@@ -75,14 +75,27 @@ extern "C" {
 }
 
 impl Firmware {
-    /// Nothing published, nothing waiting and no recovery under way.
-    fn sleep_quiet(&mut self) -> Result<bool> {
+    /// Nothing published, nothing waiting, no scrubs and no recovery under way.
+    fn sleep_engine_quiet(&mut self) -> Result<bool> {
         self.drain_rings()?;
         Ok(self.engine.flights.is_empty()
             && self.engine.pending.is_empty()
             && !self.engine.frozen
             && !self.slots.scrubbing_active()
             && self.recovery_idle()?)
+    }
+
+    /// Nothing published, nothing waiting, no recovery under way, and every device-control
+    /// record confirmed both consumed and completed.
+    fn sleep_quiet(&mut self) -> Result<bool> {
+        if !self.sleep_engine_quiet()? {
+            return Ok(false);
+        }
+        let devctl_idle = self.channels.devctl_idle()?;
+        if devctl_idle {
+            self.channels.note_devctl_settled();
+        }
+        Ok(devctl_idle && !self.channels.idle_policy_pending())
     }
 
     /// The run bit and the RTKit handshake, with the firmware's state as it was left. `held`:
@@ -109,8 +122,13 @@ impl Firmware {
         regs::mb();
         self.session.rtkit.boot()?;
         self.power.idle_hold.reset();
+        self.channels.reset_idle_policy_after_restart();
         if self.session.idle_power_off() {
-            match super::channel::devctl_submit(
+            if let Some(globals) = self.init.globals.as_ref() {
+                let _ = globals.w32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF, 1);
+                regs::wmb();
+            }
+            match super::channel::devctl_submit_tracked(
                 &mut self.session,
                 &mut self.channels,
                 &mut self.events,
@@ -118,13 +136,48 @@ impl Firmware {
                 &super::fw::channels::DevCtl::idle_power_off(true),
                 true,
             ) {
-                Ok(()) | Err(EAGAIN) => {}
-                Err(error) => {
+                Ok(()) => {
+                    self.channels.note_idle_policy_posted(true, false);
+                }
+                Err(super::channel::DevctlSubmitError::Unpublished(error))
+                    if error == EAGAIN && self.session.has_handoff_powered() =>
+                {
+                    self.channels.note_idle_policy_posted(true, false);
+                }
+                Err(super::channel::DevctlSubmitError::Unpublished(error))
+                    if error == EAGAIN =>
+                {
                     dev_warn!(
                         self.session.dev.as_ref(),
-                        "G16: post-sleep idle_power_off re-arm failed: {:?}\n",
+                        "G16: post-sleep idle_power_off re-arm deferred before publication: {:?}\n",
                         error
                     );
+                }
+                Err(super::channel::DevctlSubmitError::NotifyFailed(error)) => {
+                    self.channels.note_idle_policy_posted(true, true);
+                    dev_err!(
+                        self.session.dev.as_ref(),
+                        "G16: post-sleep idle_power_off doorbell retry exhausted: {:?}\n",
+                        error
+                    );
+                    return Err(error);
+                }
+                Err(super::channel::DevctlSubmitError::Published(error)) => {
+                    self.channels.note_idle_policy_posted(true, true);
+                    dev_err!(
+                        self.session.dev.as_ref(),
+                        "G16: post-sleep idle_power_off re-arm failed after publication: {:?}\n",
+                        error
+                    );
+                    return Err(error);
+                }
+                Err(super::channel::DevctlSubmitError::Unpublished(error)) => {
+                    dev_err!(
+                        self.session.dev.as_ref(),
+                        "G16: post-sleep idle_power_off re-arm failed before publication: {:?}\n",
+                        error
+                    );
+                    return Err(error);
                 }
             }
         }
@@ -236,7 +289,7 @@ impl Shared {
             {
                 let mut state = self.state.lock();
                 let firmware = state.as_deref_mut().ok_or(ENODEV)?;
-                if firmware.sleep_quiet()? {
+                if firmware.sleep_engine_quiet()? {
                     return Ok(());
                 }
             }
@@ -340,9 +393,11 @@ impl Shared {
             let mut state = self.state.lock();
             match state.as_deref_mut() {
                 Some(firmware) => firmware
-                    .sleep_quiet()
+                    .sleep_engine_quiet()
                     .and_then(|quiet| if quiet { Ok(()) } else { Err(EBUSY) })
                     .and_then(|_| firmware.release_idle_hold_for_sleep())
+                    .and_then(|_| firmware.sleep_quiet())
+                    .and_then(|quiet| if quiet { Ok(()) } else { Err(EBUSY) })
                     .and_then(|_| {
                         if self.leave_for_commit(firmware, stop, quiet, sram) {
                             if early {

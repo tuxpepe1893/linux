@@ -611,10 +611,17 @@ impl Firmware {
     /// firmware's 2 ms core idle delay; sustained/bursty workloads or explicit sysfs overrides
     /// hold the cores awake and release once idle expires.
     pub(crate) fn service_idle_hold(&mut self, now: u64) -> Result {
-        if !self.session.idle_power_off()
-            || self.recovery.failed().is_some()
+        if self.recovery.failed().is_some()
             || self.session.shared.sleeping.load(Ordering::Acquire)
         {
+            return Ok(());
+        }
+        // Proactively retry any pending devctl doorbell independently of new submissions
+        // and `IdleHoldAction::None`.
+        if !self.service_pending_devctl_doorbell()? {
+            return Ok(());
+        }
+        if !self.session.idle_power_off() {
             return Ok(());
         }
         let (configured_ms, user_overridden) = idle_hold_policy();
@@ -626,29 +633,63 @@ impl Firmware {
                 .step(now, in_flight, configured_ms, user_overridden)
             {
                 policy::IdleHoldAction::None | policy::IdleHoldAction::Recheck(_) => return Ok(()),
-                policy::IdleHoldAction::Assert => {
-                    if self.try_set_idle_power_off(false)? {
+                policy::IdleHoldAction::Assert => match self.try_set_idle_power_off(false)? {
+                    super::channel::IdlePolicyOutcome::Applied => {
                         self.power.idle_hold.asserted();
-                    } else {
+                    }
+                    super::channel::IdlePolicyOutcome::DoorbellPending => {
+                        // Record was published (`GLOBALS_IDLE_POWER_OFF = 0`): keep host hold
+                        // state aligned with the published command while delayed polling retries
+                        // the existing doorbell without advancing `devctl_producer`.
+                        self.power.idle_hold.asserted();
                         return Ok(());
                     }
-                }
-                policy::IdleHoldAction::Release => {
-                    if self.try_set_idle_power_off(true)? {
+                    super::channel::IdlePolicyOutcome::Deferred => return Ok(()),
+                },
+                policy::IdleHoldAction::Release => match self.try_set_idle_power_off(true)? {
+                    super::channel::IdlePolicyOutcome::Applied
+                    | super::channel::IdlePolicyOutcome::DoorbellPending => {
                         self.power.idle_hold.released();
+                        return Ok(());
                     }
-                    return Ok(());
-                }
+                    super::channel::IdlePolicyOutcome::Deferred => return Ok(()),
+                },
             }
         }
         Ok(())
     }
 
-    /// Releases any held GPU idle policy before system sleep so the firmware enters sleep
-    /// with `GLOBALS_IDLE_POWER_OFF = 1` and `DevCtl::idle_power_off(true)` active.
+    /// Drains any in-flight device-control record to confirmed completion and releases any held
+    /// GPU idle policy before system sleep so the firmware never enters sleep with an
+    /// outstanding devctl record or with `GLOBALS_IDLE_POWER_OFF = 0`.
     pub(crate) fn release_idle_hold_for_sleep(&mut self) -> Result {
-        if self.session.idle_power_off() && self.power.idle_hold.holding() {
-            self.set_idle_power_off_sync(true)?;
+        // Always drain any earlier async devctl (including an `idle_power_off(true)` posted just
+        // before `released()` cleared `holding()`) before committing sleep.
+        self.drain_devctl_locked()?;
+        if self.session.idle_power_off() {
+            let posted_blocks_idle = self
+                .channels
+                .posted_idle_policy()
+                .is_some_and(|policy| !policy.allow_idle);
+            let globals_blocks_idle = self
+                .init
+                .globals
+                .as_ref()
+                .and_then(|g| g.r32(super::fw::initdata::GLOBALS_IDLE_POWER_OFF).ok())
+                .is_some_and(|val| val == 0);
+            if self.power.idle_hold.holding() || posted_blocks_idle || globals_blocks_idle {
+                if let Err(err) = self.set_idle_power_off_sync(true) {
+                    if err.is_published() {
+                        // Release was already published to firmware: align host hold state with
+                        // `GLOBALS_IDLE_POWER_OFF = 1` while `channels.idle_policy_pending()`
+                        // retains the unconfirmed firmware command (and any undelivered doorbell)
+                        // for later retry/reconciliation.
+                        self.power.idle_hold.released();
+                    }
+                    return Err(err.into_error());
+                }
+            }
+            self.drain_devctl_locked()?;
         }
         self.power.idle_hold.reset();
         Ok(())
