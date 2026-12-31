@@ -319,14 +319,17 @@ static void brcmf_pcie_write_pcie32(struct brcmf_pciedev_info *d,int r,u32 v) {
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d,int c) {(void)d;(void)c;}
 static void brcmf_pcie_hostready(struct brcmf_pciedev_info *d) {assert(d->irq_ready);d->ready=true;}
 static void brcmf_chip_detach(void *c) {(void)c;}
-static unsigned chip_resets;
+static unsigned chip_resets, chip_passives;
+static int reset_device_error;
 static void pci_clear_master(struct pci_dev *p) {p->no_master=true;}
+static void brcmf_chip_set_passive(void *c) {assert(c);chip_passives++;}
 static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *d) {d->irq_allocated=d->have_msi=false;}
 /* Only a chip that is still there may be reset, before its rings are freed, and
  * with MSI off: on BCM4388 the reset can take the host down otherwise. */
-static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *d) {
+static int brcmf_pcie_reset_device(struct brcmf_pciedev_info *d) {
  assert(device_present && d->ci && d->pdev->no_master && !removes);
  assert(!d->irq_allocated && !d->have_msi);chip_resets++;
+ return reset_device_error;
 }
 static void brcmf_pcie_remove(struct pci_dev *p) {(void)p;removes++;}
 static int brcmf_pcie_probe(struct pci_dev *p,void *id) {(void)p;(void)id;probes++;return probe_error;}
@@ -481,7 +484,7 @@ static void reset(void) {
  devinfo.shared.tcm_base_address=0x800;tcm_shared=0;relayed=false;
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
  failure=translation=d0_error=probe_error=wake_error=save_error=aspm_disable_error=0;
- pdev.no_master=false;chip_resets=0;
+ pdev.no_master=false;chip_resets=chip_passives=0;reset_device_error=0;
  ack=true;retain=1;d3_informs=d0_informs=aspm_disables=aspm_restores=0;aspm_suppressed_mask=0;aspm_at_pci_save=0;
  wq_frozen=false;l1_hold_cancels=0;
  pm_suspend_target_state=PM_SUSPEND_TO_IDLE;feats=0;wakeup_enabled=true;
@@ -745,8 +748,13 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && ndev[0].stopped && msgbuf.tx_suspended);
   retain=kept==2?0xffffffffU:kept;probe_error=fail?-EIO:0;
   assert(brcmf_pcie_pm_leave_D3(&device)==probe_error);
-  assert(removes==1 && probes==1 && !d0_informs && chip_resets==(kept==1));cases++;
+  assert(removes==1 && probes==1 && !d0_informs && chip_resets==(kept==1) && !chip_passives);cases++;
  }
+ /* If brcmf_pcie_reset_device() fails on an unacked D3 resume, passive fallback still runs. */
+ reset();ack=false;assert(!brcmf_pcie_pm_enter_D3(&device));
+ retain=1;reset_device_error=-EIO;
+ assert(!brcmf_pcie_pm_leave_D3(&device));
+ assert(removes==1 && probes==1 && !d0_informs && chip_resets==1 && chip_passives==1 && pdev.no_master);cases++;
  /* An answered D3 keeps the hot resume and bus mastering. */
  reset();assert(!brcmf_pcie_pm_enter_D3(&device) && !devinfo.d3_unacked && !pdev.no_master);
  assert(!brcmf_pcie_pm_leave_D3(&device) && d0_informs==1 && !removes && !chip_resets);cases++;
@@ -1263,7 +1271,15 @@ def main():
     elif args.mutation == 'd3-timeout-hot':
         body = body.replace('if (devinfo->d3_unacked) {', 'if (false) {')
     elif args.mutation == 'd3-timeout-reset':
-        body = body.replace('\t\t\tbrcmf_pcie_reset_device(devinfo);\n', '\t\t\t;\n')
+        anchor = (
+            '\t\t\tif (brcmf_pcie_reset_device(devinfo)) {\n'
+            '\t\t\t\tpci_clear_master(devinfo->pdev);\n'
+            '\t\t\t\tif (devinfo->ci)\n'
+            '\t\t\t\t\tbrcmf_chip_set_passive(devinfo->ci);\n'
+            '\t\t\t}\n'
+        )
+        assert anchor in body
+        body = body.replace(anchor, '\t\t\t;\n', 1)
     elif args.mutation == 'd3-timeout-irq':
         body = body.replace('\t\t\tbrcmf_pcie_release_irq(devinfo);\n', '')
     code = PREFIX.replace('/* STOP_REASONS */', reasons) + CALLBACK_STUBS + body + MAIN

@@ -1125,7 +1125,10 @@ static int brcmf_chip_recognition(struct brcmf_chip_priv *ci)
 	 * but further access may require a chip specific reset at this point.
 	 */
 	if (ci->ops->reset) {
-		ci->ops->reset(ci->ctx, &ci->pub);
+		ret = ci->ops->reset(ci->ctx, &ci->pub);
+		if (ret)
+			return ret;
+
 		brcmf_chip_set_passive(&ci->pub);
 	}
 

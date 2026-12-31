@@ -429,6 +429,9 @@ struct brcmf_pciedev_info {
 	/* This binding blocked reset work for the active radio transaction. */
 	bool sleep_reset_blocked;
 	bool in_irq;
+	bool pci_enabled;
+	struct delayed_work reset_retry_work;
+	unsigned int reset_retry_ms;
 	struct pci_dev *pdev;
 	char fw_name[BRCMF_FW_NAME_LEN];
 	char sig_name[BRCMF_FW_NAME_LEN];
@@ -463,6 +466,8 @@ struct brcmf_pciedev_info {
 	struct mutex l1_hold_lock; /* protects l1_hold_mask and ASPM L1 state */
 	struct work_struct l1_hold_work;
 	u8 l1_hold_mask;
+	u16 saved_aspmc;
+	bool saved_aspmc_valid;
 	bool link_active;
 	bool wakeup_created;
 	bool wakeup_capable;
@@ -785,7 +790,121 @@ brcmf_pcie_select_core(struct brcmf_pciedev_info *devinfo, u16 coreid)
 }
 
 
-static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
+static bool brcmf_pcie_cfgreg_val_valid(u16 offset, u32 val)
+{
+	switch (offset) {
+	case BRCMF_PCIE_CFGREG_STATUS_CMD:
+	case BRCMF_PCIE_CFGREG_PM_CSR:
+	case BRCMF_PCIE_CFGREG_LINK_STATUS_CTRL2:
+		return !PCI_POSSIBLE_ERROR(val) &&
+		       !PCI_POSSIBLE_ERROR((u16)val);
+	case BRCMF_PCIE_CFGREG_MSI_CAP:
+	case BRCMF_PCIE_CFGREG_MSI_ADDR_L:
+	case BRCMF_PCIE_CFGREG_RBAR_CTRL:
+	case BRCMF_PCIE_CFGREG_PML1_SUB_CTRL1:
+	case BRCMF_PCIE_CFGREG_REG_BAR2_CONFIG:
+	case BRCMF_PCIE_CFGREG_REG_BAR3_CONFIG:
+		return !PCI_POSSIBLE_ERROR(val);
+	case BRCMF_PCIE_CFGREG_MSI_ADDR_H:
+	case BRCMF_PCIE_CFGREG_MSI_DATA:
+		/* Upper MSI address and MSI data/mask registers may be all ones. */
+		return true;
+	default:
+		return !PCI_POSSIBLE_ERROR(val);
+	}
+}
+
+/*
+ * pci_disable_msi() drops software ownership even when a config write
+ * misses the endpoint. BCM4388 can reset the host if the watchdog fires
+ * with MSI still enabled. Verify live control after the link recovers.
+ */
+static int brcmf_pcie_check_msi_disabled(struct pci_dev *pdev)
+{
+	int pos = pdev->msi_cap + PCI_MSI_FLAGS;
+	u16 control;
+
+	if (pci_dev_msi_enabled(pdev))
+		return -EBUSY;
+	if (!pdev->msi_cap)
+		return pdev->device == BRCM_PCIE_4388_DEVICE_ID ? -ENODEV : 0;
+
+	if (pci_read_config_word(pdev, pos, &control) ||
+	    PCI_POSSIBLE_ERROR(control))
+		return -EIO;
+	if (!(control & PCI_MSI_FLAGS_ENABLE))
+		return 0;
+
+	control &= ~PCI_MSI_FLAGS_ENABLE;
+	if (pci_write_config_word(pdev, pos, control) ||
+	    pci_read_config_word(pdev, pos, &control) ||
+	    PCI_POSSIBLE_ERROR(control) || (control & PCI_MSI_FLAGS_ENABLE))
+		return -EIO;
+
+	return 0;
+}
+
+/*
+ * Retry transient configuration errors before firing the watchdog. Keep
+ * the IRQ down, the RX buffers mapped and the ASPM reset guard held. A
+ * failed LNKCTL write may have reached the device, so never replace a
+ * good snapshot with one taken after an attempted write.
+ */
+static int brcmf_pcie_prepare_reset(struct brcmf_pciedev_info *devinfo,
+				    bool fn_reset)
+{
+	struct pci_dev *pdev = devinfo->pdev;
+	bool saved = false;
+	int attempt, err;
+	u16 lnkctl;
+
+	for (attempt = 0; attempt < (fn_reset ? 3 : 1); attempt++) {
+		if (attempt)
+			msleep(20);
+
+		if (fn_reset && !saved) {
+			err = pci_save_state(pdev);
+			if (err)
+				continue;
+			saved = true;
+		}
+
+		if (fn_reset) {
+			err = brcmf_pcie_check_msi_disabled(pdev);
+			if (err)
+				continue;
+		}
+
+		/* Disable ASPM without replaying Link Status. */
+		brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+		err = pcibios_err_to_errno(pcie_capability_read_word(pdev,
+								     PCI_EXP_LNKCTL,
+								     &lnkctl));
+		if (err)
+			continue;
+		if (PCI_POSSIBLE_ERROR(lnkctl)) {
+			err = -EIO;
+			continue;
+		}
+		if (!fn_reset && !devinfo->saved_aspmc_valid) {
+			devinfo->saved_aspmc = lnkctl & PCI_EXP_LNKCTL_ASPMC;
+			devinfo->saved_aspmc_valid = true;
+		}
+
+		lnkctl &= ~PCI_EXP_LNKCTL_ASPMC;
+		err = pcibios_err_to_errno(pcie_capability_write_word(pdev,
+								      PCI_EXP_LNKCTL,
+								      lnkctl));
+		if (!err)
+			return 0;
+	}
+
+	if (fn_reset)
+		pdev->state_saved = false;
+	return err;
+}
+
+static int brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
 {
 	struct brcmf_core *core;
 	static const u16 cfg_offset[] = {
@@ -801,14 +920,13 @@ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
 		BRCMF_PCIE_CFGREG_REG_BAR2_CONFIG,
 		BRCMF_PCIE_CFGREG_REG_BAR3_CONFIG
 	};
-	bool fn_reset = false;
-	bool saved = false;
+	bool fn_reset;
 	u32 i;
 	u32 val;
-	u32 lsc;
+	int err;
 
 	if (!devinfo->ci)
-		return;
+		return 0;
 
 	/*
 	 * On chipcommon rev >= 65 the watchdog below also resets PCIe function
@@ -821,33 +939,21 @@ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
 	 * suspend.
 	 */
 	core = brcmf_chip_get_chipcommon(devinfo->ci);
-	if (core->rev >= 65) {
-		int err = pci_save_state(devinfo->pdev);
-
-		if (err) {
-			pci_err(devinfo->pdev, "failed to save PCI state: %d\n", err);
-			devinfo->pdev->state_saved = false;
-		} else {
-			saved = true;
-		}
+	fn_reset = core->rev >= 65;
+	pcie_aspm_reset_begin(devinfo->pdev);
+	err = brcmf_pcie_prepare_reset(devinfo, fn_reset);
+	if (err) {
+		pci_err(devinfo->pdev, "failed to prepare watchdog reset: %d\n",
+			err);
+		pcie_aspm_reset_end(devinfo->pdev);
+		return err;
 	}
-
-	/* Disable ASPM */
-	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
-	pci_read_config_dword(devinfo->pdev, BRCMF_PCIE_REG_LINK_STATUS_CTRL,
-			      &lsc);
-	val = lsc & (~BRCMF_PCIE_LINK_STATUS_CTRL_ASPM_ENAB);
-	pci_write_config_dword(devinfo->pdev, BRCMF_PCIE_REG_LINK_STATUS_CTRL,
-			       val);
 
 	/* Watchdog reset */
 	brcmf_pcie_select_core(devinfo, BCMA_CORE_CHIPCOMMON);
-	core = brcmf_chip_get_chipcommon(devinfo->ci);
 
-	if (core->rev >= 65) {
+	if (fn_reset) {
 		u32 mask = CC_WD_SSRESET_PCIE_F0_EN;
-
-		fn_reset = true;
 
 		core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
 		if (core->rev < 66)
@@ -869,36 +975,108 @@ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
 		msleep(100);
 	}
 
-	/* Restore ASPM */
-	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
-	pci_write_config_dword(devinfo->pdev, BRCMF_PCIE_REG_LINK_STATUS_CTRL,
-			       lsc);
-
 	/*
 	 * Put the PCI core's configuration back. Otherwise the function runs
 	 * with the reset defaults while the core still holds the assigned
 	 * values, and the next pci_restore_state() (system resume) rewrites
 	 * them on a live, bus-mastering function: BAR 2 changes size under
-	 * running firmware. Only a state saved above is put back.
+	 * running firmware.
+	 *
+	 * When pci_restore_state() runs, do not raw-write saved LNKCTL first:
+	 * doing so re-enables ASPM L1/CLKPM while LTR, DEVCTL2.LTR_EN, and
+	 * L1SS are still cleared by the function reset. Let pci_restore_state()
+	 * restore LTR -> DEVCTL2 -> L1SS -> LNKCTL in PCIe spec order.
+	 *
+	 * On older chips (!fn_reset), refresh PCIe2 config registers (including
+	 * PML1_SUB_CTRL1) while ASPM is still disabled, then restore only
+	 * PCI_EXP_LNKCTL_ASPMC via checked RMW while respecting upstream L1.
 	 */
-	if (fn_reset && saved)
+	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+	if (fn_reset) {
 		pci_restore_state(devinfo->pdev);
+		devinfo->saved_aspmc_valid = false;
+		pcie_aspm_driver_clear_failed(devinfo->pdev);
+		pcie_aspm_reset_end(devinfo->pdev);
+	} else {
+		struct pci_dev *parent = pci_upstream_bridge(devinfo->pdev);
+		u16 cur_lnkctl = 0;
+		u16 restore_aspmc = devinfo->saved_aspmc;
+		u32 cfg_vals[ARRAY_SIZE(cfg_offset)];
 
-	core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
-	if (core->rev <= 13) {
-		for (i = 0; i < ARRAY_SIZE(cfg_offset); i++) {
-			brcmf_pcie_write_pcie32(devinfo,
-					       BRCMF_PCIE_PCIE2REG_CONFIGADDR,
-					       cfg_offset[i]);
-			val = brcmf_pcie_read_pcie32(devinfo,
-				BRCMF_PCIE_PCIE2REG_CONFIGDATA);
-			brcmf_dbg(PCIE, "config offset 0x%04x, value 0x%04x\n",
-				  cfg_offset[i], val);
-			brcmf_pcie_write_pcie32(devinfo,
-					       BRCMF_PCIE_PCIE2REG_CONFIGDATA,
-					       val);
+		core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
+		if (core->rev <= 13) {
+			for (i = 0; i < ARRAY_SIZE(cfg_offset); i++) {
+				brcmf_pcie_write_pcie32(devinfo,
+							BRCMF_PCIE_PCIE2REG_CONFIGADDR,
+							cfg_offset[i]);
+				val = brcmf_pcie_read_pcie32(devinfo,
+							     BRCMF_PCIE_PCIE2REG_CONFIGDATA);
+				brcmf_dbg(PCIE, "config offset 0x%04x, value 0x%08x\n",
+					  cfg_offset[i], val);
+				if (!brcmf_pcie_cfgreg_val_valid(cfg_offset[i],
+								 val)) {
+					pci_err(devinfo->pdev,
+						"invalid PCIe2 config reg %#06x=%#010x after reset; leaving ASPM suppressed\n",
+						cfg_offset[i], val);
+					pcie_aspm_driver_mark_failed(devinfo->pdev);
+					pcie_aspm_reset_end(devinfo->pdev);
+					return -EIO;
+				}
+				cfg_vals[i] = val;
+			}
+			for (i = 0; i < ARRAY_SIZE(cfg_offset); i++) {
+				brcmf_pcie_write_pcie32(devinfo,
+							BRCMF_PCIE_PCIE2REG_CONFIGADDR,
+							cfg_offset[i]);
+				brcmf_pcie_write_pcie32(devinfo,
+							BRCMF_PCIE_PCIE2REG_CONFIGDATA,
+							cfg_vals[i]);
+			}
+		}
+
+		err = pcibios_err_to_errno(pcie_capability_read_word(devinfo->pdev,
+								     PCI_EXP_LNKCTL,
+								     &cur_lnkctl));
+		if (!err && PCI_POSSIBLE_ERROR(cur_lnkctl))
+			err = -EIO;
+		if (!err && (restore_aspmc & PCI_EXP_LNKCTL_ASPM_L1)) {
+			u16 plnkctl = 0;
+
+			if (!parent ||
+			    READ_ONCE(parent->l1ss_recovery_failed) ||
+			    READ_ONCE(devinfo->pdev->l1ss_timing_failed) ||
+			    READ_ONCE(parent->l1ss_timing_failed) ||
+			    pcie_capability_read_word(parent, PCI_EXP_LNKCTL,
+						      &plnkctl) ||
+			    PCI_POSSIBLE_ERROR(plnkctl) ||
+			    !(plnkctl & PCI_EXP_LNKCTL_ASPM_L1))
+				restore_aspmc &= ~PCI_EXP_LNKCTL_ASPM_L1;
+		}
+		if (!err) {
+			u16 next = (cur_lnkctl & ~PCI_EXP_LNKCTL_ASPMC) |
+				   restore_aspmc;
+			int wret = pcie_capability_write_word(devinfo->pdev,
+							      PCI_EXP_LNKCTL,
+							      next);
+
+			err = pcibios_err_to_errno(wret);
+		}
+		if (err) {
+			pcie_aspm_driver_mark_failed(devinfo->pdev);
+		} else {
+			devinfo->saved_aspmc_valid = false;
+			pcie_aspm_driver_clear_failed(devinfo->pdev);
+		}
+		pcie_aspm_reset_end(devinfo->pdev);
+		if (err) {
+			pci_err(devinfo->pdev,
+				"failed to restore LNKCTL after reset: %d\n",
+				err);
+			return err;
 		}
 	}
+
+	return 0;
 }
 
 
@@ -2207,6 +2385,59 @@ static void brcmf_pcie_set_link_active(struct device *dev, bool active)
 	schedule_work(&devinfo->l1_hold_work);
 }
 
+/*
+ * An inaccessible dongle can miss both the watchdog and a bus master
+ * disable. Keep its RX mappings until reset succeeds. Back off while the
+ * link is down, without pinning the module or replacing the PCI binding.
+ */
+static void brcmf_pcie_defer_reset(struct brcmf_pciedev_info *devinfo)
+{
+	if (pci_dev_is_disconnected(devinfo->pdev))
+		return;
+
+	devinfo->reset_retry_ms = devinfo->reset_retry_ms ?
+		min(devinfo->reset_retry_ms * 2, 30000U) : 250;
+	queue_delayed_work(system_freezable_wq, &devinfo->reset_retry_work,
+			   msecs_to_jiffies(devinfo->reset_retry_ms));
+}
+
+static void brcmf_pcie_reset_retry_work(struct work_struct *work)
+{
+	struct brcmf_pciedev_info *devinfo =
+		container_of(to_delayed_work(work), struct brcmf_pciedev_info,
+			     reset_retry_work);
+	struct pci_dev *pdev = devinfo->pdev;
+	struct device *dev = &pdev->dev;
+	struct brcmf_bus *bus;
+	u16 cmd;
+
+	/* Remove and shutdown drain this work with the device lock held. */
+	if (!device_trylock(dev)) {
+		brcmf_pcie_defer_reset(devinfo);
+		return;
+	}
+	bus = dev_get_drvdata(dev);
+	if (!bus || bus->bus_priv.pcie->devinfo != devinfo ||
+	    pci_dev_is_disconnected(pdev))
+		goto unlock;
+
+	/* Do not start a BAR access or watchdog attempt on a dead link. */
+	if (apple_radio_sleep_owned(dev) || devinfo->sleep_reset_blocked ||
+	    READ_ONCE(devinfo->d3_suspended) ||
+	    pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
+	    PCI_POSSIBLE_ERROR(cmd) || !(cmd & PCI_COMMAND_MEMORY) ||
+	    brcmf_pcie_check_msi_disabled(pdev)) {
+		brcmf_pcie_defer_reset(devinfo);
+		goto unlock;
+	}
+
+	/* Hand the binding back to the ordinary, serialized reset path. */
+	brcmf_bus_setup_end(bus);
+	brcmf_bus_schedule_reset(bus);
+unlock:
+	device_unlock(dev);
+}
+
 static int brcmf_pcie_reset(struct device *dev)
 {
 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
@@ -2255,7 +2486,34 @@ static int brcmf_pcie_reset(struct device *dev)
 	 * firmware that is still running DMAs into the RX buffers that
 	 * brcmf_detach() unmaps.
 	 */
-	brcmf_pcie_reset_device(devinfo);
+	err = brcmf_pcie_reset_device(devinfo);
+	if (!err && devinfo->reset_retry_ms) {
+		struct pci_dev *pdev = devinfo->pdev;
+		u16 cmd;
+
+		/* The successful reset may have restored a cleared master bit. */
+		pci_set_master(pdev);
+		if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
+		    PCI_POSSIBLE_ERROR(cmd) || !(cmd & PCI_COMMAND_MASTER))
+			err = -EIO;
+		else
+			devinfo->reset_retry_ms = 0;
+	}
+	if (err) {
+		pci_clear_master(devinfo->pdev);
+		if (devinfo->ci && brcmf_chip_get_chipcommon(devinfo->ci)->rev >= 65) {
+			/* Keep setup_running set until the link is usable again. */
+			dev_err(dev, "Deferring PCIe firmware reset: %d\n", err);
+			brcmf_pcie_fwcon_timer(devinfo, false);
+			/* Publish failure before waking brcmf_pcie_pm_prepare(). */
+			smp_store_release(&devinfo->setup_failed, true);
+			wake_up_all(&devinfo->setup_wait);
+			brcmf_pcie_defer_reset(devinfo);
+			return err;
+		}
+		if (devinfo->ci)
+			brcmf_chip_set_passive(devinfo->ci);
+	}
 
 	brcmf_detach(dev);
 	cancel_work_sync(&devinfo->l1_hold_work);
@@ -2265,6 +2523,15 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_release_ringbuffers(devinfo);
 	kfree(bus_if->msgbuf->flowrings);
 	bus_if->msgbuf->flowrings = NULL;
+
+	if (err) {
+		dev_err(dev, "Failed to reset device: %d\n", err);
+		/* Pairs with smp_load_acquire() in brcmf_pcie_pm_prepare(). */
+		smp_store_release(&devinfo->setup_failed, true);
+		wake_up_all(&devinfo->setup_wait);
+		brcmf_bus_setup_end(bus_if);
+		return err;
+	}
 
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
 	if (!fwreq) {
@@ -2720,6 +2987,7 @@ static int brcmf_pcie_get_resource(struct brcmf_pciedev_info *devinfo)
 		return err;
 	}
 
+	devinfo->pci_enabled = true;
 	pci_set_master(pdev);
 
 	/* Bar-0 mapped address */
@@ -2760,7 +3028,10 @@ static void brcmf_pcie_release_resource(struct brcmf_pciedev_info *devinfo)
 	if (devinfo->regs)
 		iounmap(devinfo->regs);
 
-	pci_disable_device(devinfo->pdev);
+	if (devinfo->pci_enabled) {
+		pci_disable_device(devinfo->pdev);
+		devinfo->pci_enabled = false;
+	}
 }
 
 
@@ -2805,9 +3076,15 @@ static int brcmf_pcie_buscore_reset(void *ctx, struct brcmf_chip *chip)
 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)ctx;
 	struct brcmf_core *core;
 	u32 val, reg;
+	int err;
 
 	devinfo->ci = chip;
-	brcmf_pcie_reset_device(devinfo);
+	err = brcmf_pcie_reset_device(devinfo);
+	if (err) {
+		pci_clear_master(devinfo->pdev);
+		devinfo->ci = NULL;
+		return err;
+	}
 
 	/* reginfo is not ready yet */
 	core = brcmf_chip_get_core(chip, BCMA_CORE_PCIE2);
@@ -3479,6 +3756,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return ret;
 
 	devinfo->pdev = pdev;
+	INIT_DELAYED_WORK(&devinfo->reset_retry_work, brcmf_pcie_reset_retry_work);
 	spin_lock_init(&devinfo->recovery_lock);
 	mutex_init(&devinfo->l1_hold_lock);
 	INIT_WORK(&devinfo->l1_hold_work, brcmf_pcie_l1_hold_work);
@@ -3604,6 +3882,18 @@ fail:
 	return ret;
 }
 
+static void brcmf_pcie_shutdown(struct pci_dev *pdev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(&pdev->dev);
+
+	if (!bus)
+		return;
+
+	/* Stop both producers before freeing the binding or powering down. */
+	brcmf_bus_cancel_reset_work(bus);
+	cancel_delayed_work_sync(&bus->bus_priv.pcie->devinfo->reset_retry_work);
+}
+
 
 static void
 brcmf_pcie_remove(struct pci_dev *pdev)
@@ -3628,7 +3918,7 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	if (devinfo->irq_allocated)
 		synchronize_irq(pdev->irq);
 
-	brcmf_bus_cancel_reset_work(bus);
+	brcmf_pcie_shutdown(pdev);
 
 	/*
 	 * Release the IRQ and disable MSI before resetting the chip; see the
@@ -3642,7 +3932,11 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	 * RX buffers that brcmf_detach() unmaps, which the IOMMU reports as
 	 * translation faults.
 	 */
-	brcmf_pcie_reset_device(devinfo);
+	if (brcmf_pcie_reset_device(devinfo)) {
+		pci_clear_master(pdev);
+		if (devinfo->ci)
+			brcmf_chip_set_passive(devinfo->ci);
+	}
 
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
@@ -4079,7 +4373,11 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		if (intmask && intmask != 0xffffffff) {
 			/* IRQ and MSI go first, see brcmf_pcie_reset(). */
 			brcmf_pcie_release_irq(devinfo);
-			brcmf_pcie_reset_device(devinfo);
+			if (brcmf_pcie_reset_device(devinfo)) {
+				pci_clear_master(devinfo->pdev);
+				if (devinfo->ci)
+					brcmf_chip_set_passive(devinfo->ci);
+			}
 		}
 		goto cleanup;
 	}
@@ -4367,6 +4665,7 @@ static struct pci_driver brcmf_pciedrvr = {
 	.id_table = brcmf_pcie_devid_table,
 	.probe = brcmf_pcie_probe,
 	.remove = brcmf_pcie_remove,
+	.shutdown = brcmf_pcie_shutdown,
 #ifdef CONFIG_PM
 	.driver.pm = &brcmf_pciedrvr_pm,
 #endif
