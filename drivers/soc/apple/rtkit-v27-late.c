@@ -21,9 +21,9 @@ EXPORT_SYMBOL_GPL(apple_rtkit_v27_set_after_ap);
 
 bool apple_rtkit_v27_live(struct apple_rtkit *rtk)
 {
-	return !rtk->crashed && !rtk->shutting_down &&
-		rtk->ap_power_state == APPLE_RTKIT_PWR_STATE_ON &&
-		rtk->iop_power_state == APPLE_RTKIT_PWR_STATE_ON;
+	return !READ_ONCE(rtk->crashed) && !READ_ONCE(rtk->shutting_down) &&
+		READ_ONCE(rtk->ap_power_state) == APPLE_RTKIT_PWR_STATE_ON &&
+		READ_ONCE(rtk->iop_power_state) == APPLE_RTKIT_PWR_STATE_ON;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_v27_live);
 
@@ -63,9 +63,9 @@ int apple_rtkit_v27_arm(struct apple_rtkit *rtk, struct apple_rtkit_v27_scope **
 	int ret;
 
 	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) ||
-	    !apple_rtkit_v27_rx_drained(rtk) || rtk->strict_idle_poisoned || rtk->crashed ||
-	    rtk->shutting_down || rtk->ap_power_state != APPLE_RTKIT_PWR_STATE_ON ||
-	    rtk->iop_power_state != APPLE_RTKIT_PWR_STATE_ON || b->irq_recv_not_empty < 0 ||
+	    !apple_rtkit_v27_rx_drained(rtk) ||
+	    READ_ONCE(rtk->strict_idle_poisoned) ||
+	    !apple_rtkit_v27_live(rtk) || b->irq_recv_not_empty < 0 ||
 	    !apple_mbox_poll_one_supported(b))
 		return -EBUSY;
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
@@ -75,7 +75,8 @@ int apple_rtkit_v27_arm(struct apple_rtkit *rtk, struct apple_rtkit_v27_scope **
 		kfree(s);
 		return -EBUSY;
 	}
-	if (b->removing || !b->active || b->cookie != rtk || b->rx != apple_rtkit_rx ||
+	if (READ_ONCE(b->removing) || !READ_ONCE(b->active) ||
+	    b->cookie != rtk || b->rx != apple_rtkit_rx ||
 	    !b->dev->driver || !try_module_get(b->dev->driver->owner)) {
 		mutex_unlock(&b->lifecycle_lock);
 		kfree(s);
@@ -87,7 +88,9 @@ int apple_rtkit_v27_arm(struct apple_rtkit *rtk, struct apple_rtkit_v27_scope **
 	s->held = true;
 	INIT_KFIFO(s->deferred);
 	apple_mbox_hold_rx(b); /* process-context IRQ synchronization, never final commit */
-	if (!apple_rtkit_v27_rx_drained(rtk)) {
+	if (!apple_rtkit_v27_rx_drained(rtk) ||
+	    READ_ONCE(rtk->strict_idle_poisoned) ||
+	    !apple_rtkit_v27_live(rtk)) {
 		ret = -EBUSY;
 		goto undo;
 	}
@@ -116,10 +119,10 @@ int apple_rtkit_v27_check(struct apple_rtkit_v27_scope *s, bool committed)
 	int ret;
 
 	if (!s || !s->held || s->failed || s->stopped ||
-	    s->rtk->mbox->removing || !s->rtk->mbox->active ||
-	    s->rtk->crashed || !apple_rtkit_v27_rx_drained(s->rtk) ||
-	    s->rtk->ap_power_state != APPLE_RTKIT_PWR_STATE_ON ||
-	    s->rtk->iop_power_state != APPLE_RTKIT_PWR_STATE_ON)
+	    READ_ONCE(s->rtk->mbox->removing) || !READ_ONCE(s->rtk->mbox->active) ||
+	    READ_ONCE(s->rtk->strict_idle_poisoned) ||
+	    !apple_rtkit_v27_rx_drained(s->rtk) ||
+	    !apple_rtkit_v27_live(s->rtk))
 		return -EBUSY;
 	if (kfifo_is_full(&s->deferred))
 		return -ENOBUFS;
@@ -188,7 +191,8 @@ int apple_rtkit_v27_idle_atomic(struct apple_rtkit_v27_scope *s)
 	 * locks, normal send, or unbounded RX drain in saved context.
 	 */
 	for (tick = 0; tick < 10000; tick++) {
-		if (rtk->crashed || rtk->mbox->removing) {
+		if (READ_ONCE(rtk->crashed) || READ_ONCE(rtk->shutting_down) ||
+		    READ_ONCE(rtk->mbox->removing)) {
 			ret = -EIO;
 			goto poison;
 		}
@@ -265,7 +269,8 @@ int apple_rtkit_v27_idle_atomic(struct apple_rtkit_v27_scope *s)
 			}
 		}
 		if (ap_ack && iop_ack && done && !echo_pending) {
-			rtk->ap_power_state = rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
+			WRITE_ONCE(rtk->ap_power_state, APPLE_RTKIT_PWR_STATE_IDLE);
+			WRITE_ONCE(rtk->iop_power_state, APPLE_RTKIT_PWR_STATE_IDLE);
 			s->stopped = true;
 			apple_mbox_set_recv_enabled(rtk->mbox, false);
 			return 0;
@@ -276,7 +281,7 @@ int apple_rtkit_v27_idle_atomic(struct apple_rtkit_v27_scope *s)
 poison:
 	s->failed = true;
 	s->error = ret;
-	rtk->strict_idle_poisoned = true;
+	WRITE_ONCE(rtk->strict_idle_poisoned, true);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_v27_idle_atomic);

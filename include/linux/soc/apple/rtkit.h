@@ -599,6 +599,20 @@ int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 message,
 			     struct completion *completion, bool atomic);
 
 /*
+ * Non-blocking variant of apple_rtkit_send_message(). Performs the same
+ * crash/running checks and DMA write barrier, then attempts one immediate
+ * mailbox FIFO write without waiting or sleeping. Returns -EBUSY on TX lock
+ * contention, -EAGAIN if the hardware FIFO is full, or -EOPNOTSUPP on
+ * mailboxes that do not support non-blocking sends.
+ *
+ * @rtk:            RTKit reference
+ * @ep:             target endpoint
+ * @message:        message to be sent
+ */
+int apple_rtkit_send_message_nowait(struct apple_rtkit *rtk, u8 ep,
+				    u64 message);
+
+/*
  * Process incoming messages in atomic context.
  * This only guarantees that messages arrive as far as the recv_message_early
  * callback; drivers expecting to handle incoming messages synchronously
