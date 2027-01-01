@@ -1169,6 +1169,7 @@
 
 &gpu {
 	compatible = "apple,agx-t8103", "apple,agx-g13g";
+	#cooling-cells = <2>;
 	apple,uat-oas = <40>;
 	apple,fw-mmio-ranges = <0x2 0x00000000 0x0 0xd8000>,
 			       <0x2 0x0e100000 0x0 0x4000>,

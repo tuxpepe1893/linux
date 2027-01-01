@@ -4068,11 +4068,14 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 			if (anv->hw->nvmmu_aliased_in_nvme) {
 				struct resource *alias;
 
-				alias = platform_get_resource_byname(pdev, IORESOURCE_MEM, "nvmmu");
-				if (alias && !devm_request_mem_region(dev, alias->start,
-								      resource_size(alias),
-								      dev_name(dev))) {
-					ret = dev_err_probe(dev, -EBUSY, "NVMMU alias busy\n");
+				alias = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+								     "nvmmu");
+				if (alias &&
+				    !devm_request_mem_region(dev, alias->start,
+							     resource_size(alias),
+							     dev_name(dev))) {
+					ret = dev_err_probe(dev, -EBUSY,
+							    "NVMMU alias busy\n");
 					goto out_detach_genpd;
 				}
 			}

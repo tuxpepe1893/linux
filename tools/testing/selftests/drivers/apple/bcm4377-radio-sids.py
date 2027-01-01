@@ -325,7 +325,7 @@ static bool bitmap_empty(unsigned long *p, int max)
 static int pm_refs;
 static int pm_runtime_get_sync(void *d) { (void)d; pm_refs++; return 0; }
 static int pm_runtime_resume_and_get(void *d) { return pm_runtime_get_sync(d); }
-static int pm_runtime_get_if_active(void *d) { pm_refs++; return 1; }
+static int pm_runtime_get_if_active(void *d) { pm_runtime_get_sync(d); return 1; }
 static void pm_runtime_put(void *d) { (void)d; assert(pm_refs>0); pm_refs--; }
 static void pm_runtime_put_noidle(void *d) { noidle_puts++;pm_runtime_put(d); }
 static int finalize_result;

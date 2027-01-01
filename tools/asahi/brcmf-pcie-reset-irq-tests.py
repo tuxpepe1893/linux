@@ -10,11 +10,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 PCIE = ROOT / 'drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c'
+PCIE_H = ROOT / 'drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.h'
 
 
 def function(source, name):
     match = re.search(
-        r'^(?:static\s+)?(?:void|int|bool)\s+' + name + r'\([^;]*?\)\s*\{',
+        r'^(?:static\s+)?(?:inline\s+)?(?:void|int|bool|u32)\s+' + name + r'\([^;]*?\)\s*\{',
         source,
         re.M,
     )
@@ -31,12 +32,15 @@ def function(source, name):
 PREFIX = r'''
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -53,14 +57,66 @@ static int pm_suspend_target_state;
 #define apple_sleep_radio_wake_relayed() true
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#define READ_ONCE(x) (x)
-#define WRITE_ONCE(x, v) ((x) = (v))
-#define smp_store_release(p, v) (*(p) = (v))
+#define HZ 100
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
+#define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
+#define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define wake_up_all(w) ((void)(w))
 #define brcmf_dbg(...) ((void)0)
 #define brcmf_err(...) ((void)0)
 #define pci_err(...) ((void)0)
 #define dev_err(...) ((void)0)
+typedef int spinlock_t;
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+static unsigned long jiffies = 1000;
+
+struct completion {
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	bool done;
+};
+
+static void init_completion(struct completion *c)
+{
+	pthread_mutex_init(&c->lock, NULL);
+	pthread_cond_init(&c->cond, NULL);
+	c->done = false;
+}
+
+static void reinit_completion(struct completion *c)
+{
+	pthread_mutex_lock(&c->lock);
+	c->done = false;
+	pthread_mutex_unlock(&c->lock);
+}
+
+static void complete_all(struct completion *c)
+{
+	pthread_mutex_lock(&c->lock);
+	c->done = true;
+	pthread_cond_broadcast(&c->cond);
+	pthread_mutex_unlock(&c->lock);
+}
+
+static void wait_for_completion(struct completion *c)
+{
+	pthread_mutex_lock(&c->lock);
+	while (!c->done)
+		pthread_cond_wait(&c->cond, &c->lock);
+	pthread_mutex_unlock(&c->lock);
+}
+
+static bool completion_done(struct completion *c)
+{
+	bool d;
+
+	pthread_mutex_lock(&c->lock);
+	d = c->done;
+	pthread_mutex_unlock(&c->lock);
+	return d;
+}
 
 #define PCI_MSI_FLAGS 2
 #define PCI_MSI_FLAGS_ENABLE 1
@@ -151,6 +207,7 @@ struct brcmf_pcie_reginfo { u32 mailboxint; u32 mailboxmask; };
 struct brcmf_commonring { int dummy; };
 struct ring { struct brcmf_commonring commonring; };
 struct firmware { const u8 *data; u32 size; };
+struct brcmf_pcie_recovery_budget { u32 count; unsigned long window; };
 struct brcmf_pciedev_info {
 	bool fw_dead;
 	bool d3_suspended;
@@ -164,12 +221,14 @@ struct brcmf_pciedev_info {
 	struct {
 		struct ring *commonrings[BRCMF_NROF_COMMON_MSGRINGS], *flowrings;
 		u32 rx_dataoffset, max_rxbufpost, max_flowrings;
+		struct { u32 base_addr; } console;
 	} shared;
 	enum brcmf_pcie_state state;
 	struct pci_dev *pdev;
 	struct brcmf_chip *ci;
 	const struct brcmf_pcie_reginfo *reginfo;
 	bool irq_allocated;
+	bool irq_ready;
 	bool in_irq;
 	bool wakeup_created;
 	bool wakeup_capable;
@@ -178,7 +237,10 @@ struct brcmf_pciedev_info {
 	bool reset_wanted;
 	bool setup_complete;
 	bool setup_failed;
+	bool unbinding;
+	bool skip_reset_vector;
 	int setup_wait;
+	struct completion fw_done;
 	struct work_struct l1_hold_work;
 	u16 saved_aspmc;
 	bool saved_aspmc_valid;
@@ -186,6 +248,8 @@ struct brcmf_pciedev_info {
 	const struct firmware *clm_fw;
 	const struct firmware *txcap_fw;
 	void *settings;
+	spinlock_t recovery_lock;
+	struct brcmf_pcie_recovery_budget crash_budget;
 };
 struct brcmf_pciedev { struct brcmf_pciedev_info *devinfo; };
 struct brcmf_msgbuf {
@@ -200,6 +264,7 @@ struct brcmf_bus {
 	bool wowl_s2idle_only;
 	bool setup_running;
 	bool dark_held, wowl_deep_relay;
+	bool removing;
 	struct { struct brcmf_pciedev *pcie; } bus_priv;
 };
 struct brcmf_fw_request {
@@ -213,6 +278,8 @@ enum ev_kind {
 	EV_FREE_IRQ,
 	EV_DISABLE_MSI,
 	EV_WD_WRITE,
+	EV_SET_PASSIVE,
+	EV_SRPWR_RELEASE,
 	EV_PCI_SAVE,
 	EV_PCI_RESTORE,
 	EV_DETACH,
@@ -273,10 +340,17 @@ static void dev_set_drvdata(struct device *d, void *p) { d->drvdata = p; }
 static void mutex_lock(struct mutex *m) { m->held++; }
 static void mutex_unlock(struct mutex *m) { m->held--; }
 static void msleep(unsigned ms) { (void)ms; }
-static void kfree(const void *p) { (void)p; }
+static bool real_kfree;
+static void kfree(const void *p) { if (real_kfree) free((void *)p); }
+static int dev_refs;
+static struct device *get_device(struct device *d) { dev_refs++; return d; }
+static void put_device(struct device *d) { (void)d; assert(dev_refs > 0); dev_refs--; }
 static bool managed_sleep;
 static unsigned prepared, suspended;
-static bool apple_radio_sleep_owned(struct device *d) { return managed_sleep; }
+static bool apple_radio_sleep_owned(struct device *d) { (void)d; return managed_sleep; }
+static bool pci_present = true;
+static bool pci_device_is_present(struct pci_dev *pdev) { (void)pdev; return pci_present; }
+static unsigned int retry_resets;
 #define BRCMF_MAX_IFS 1
 #define dev_info(...) ((void)0)
 #define brcmf_txflowblock_if(...) ((void)0)
@@ -304,7 +378,7 @@ static int apple_radio_sleep_endpoint_suspended(struct device *dev)
 
 static void brcmf_pcie_bus_console_read(struct brcmf_pciedev_info *d, bool e) { (void)d; (void)e; }
 static void brcmf_pcie_fwcon_timer(struct brcmf_pciedev_info *d, bool a) { (void)d; (void)a; }
-static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *d) { (void)d; }
+static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *d) { d->irq_ready = false; }
 static void brcmf_pcie_disable_irq_wake(struct brcmf_pciedev_info *d) { (void)d; }
 static void synchronize_irq(int irq) { (void)irq; }
 static void device_wakeup_disable(struct device *d) { (void)d; }
@@ -313,6 +387,7 @@ static void brcmf_bus_change_state(struct brcmf_bus *b, enum brcmf_bus_state s) 
 static void brcmf_bus_cancel_reset_work(struct brcmf_bus *b)
 {
 	assert(!in_reset);
+	b->removing = true;
 	reset_work_cancelled = true;
 	reset_queued = false;
 }
@@ -322,6 +397,14 @@ static void brcmf_bus_schedule_reset(struct brcmf_bus *b)
 {
 	assert(!b->setup_running && !reset_work_cancelled && !reset_queued);
 	reset_queued = true;
+}
+static bool brcmf_bus_retry_reset(struct brcmf_bus *b)
+{
+	if (!b->drvr || b->removing)
+		return false;
+	b->setup_running = false;
+	retry_resets++;
+	return true;
 }
 static void cancel_delayed_work_sync(struct delayed_work *w)
 {
@@ -362,8 +445,9 @@ static void pci_disable_device(struct pci_dev *pdev)
 #define iounmap(ptr) ((void)(ptr))
 static const struct firmware code, sig, clm, txcap;
 static u8 nvram;
-static unsigned int code_puts, sig_puts, nvram_puts, crashes, unbinds;
-static int ram_error, irq_error, download_error = -ETIMEDOUT;
+static unsigned int code_puts, sig_puts, nvram_puts, clm_puts, txcap_puts, crashes, unbinds;
+static int ram_error, irq_error, dl_error = -ETIMEDOUT;
+#define download_error dl_error
 
 static void release_firmware(const struct firmware *fw)
 {
@@ -371,6 +455,10 @@ static void release_firmware(const struct firmware *fw)
 		code_puts++;
 	else if (fw == &sig)
 		sig_puts++;
+	else if (fw == &clm)
+		clm_puts++;
+	else if (fw == &txcap)
+		txcap_puts++;
 	else
 		assert(!fw);
 }
@@ -382,7 +470,18 @@ static void brcmf_fw_nvram_free(void *data)
 		nvram_puts++;
 	}
 }
-static void brcmf_chip_detach(struct brcmf_chip *ci) { (void)ci; }
+static bool race_mode;
+static _Atomic bool race_in_download;
+static _Atomic bool race_allow_exit;
+static _Atomic bool race_download_done;
+
+static void brcmf_chip_detach(struct brcmf_chip *ci)
+{
+	assert(!race_mode || atomic_load(&race_download_done));
+	if (real_kfree)
+		free(ci);
+}
+static void brcmf_chip_srpwr_release(struct brcmf_chip *ci) { if (ci) record(EV_SRPWR_RELEASE, NULL); }
 static void brcmf_release_module_param(void *s) { (void)s; }
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d, u32 id) { (void)d; (void)id; }
 static u32 brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *d, u32 r)
@@ -426,6 +525,7 @@ static void pci_clear_master(struct pci_dev *p)
 static void brcmf_chip_set_passive(struct brcmf_chip *ci)
 {
 	assert(ci);
+	record(EV_SET_PASSIVE, NULL);
 	chip_passives++;
 	if (tracking && !tracking->outage)
 		tracking->firmware_alive = false;
@@ -557,6 +657,7 @@ static void pci_restore_state(struct pci_dev *pdev)
 static void brcmf_detach(struct device *dev)
 {
 	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	assert(!race_mode || atomic_load(&race_download_done));
 	if (tracking) {
 		assert(!tracking->firmware_alive);
 		tracking->rx_mapped = false;
@@ -592,11 +693,21 @@ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *d)
 	return 0;
 }
 #define brcmf_fw_crashed(dev) (crashes++)
-#define device_release_driver(dev) (unbinds++)
+static bool unbind_saw_fw_done;
+static void device_release_driver(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *info = bus ? bus->bus_priv.pcie->devinfo : NULL;
+
+	unbinds++;
+	if (info)
+		unbind_saw_fw_done = completion_done(&info->fw_done);
+}
 static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *d)
 {
 	static struct ring rings[BRCMF_NROF_COMMON_MSGRINGS + 1];
 
+	assert(!ram_error && !irq_error && !dl_error);
 	assert(d->irq_allocated && !d->pdev->no_master);
 	for (unsigned i = 0; i < BRCMF_NROF_COMMON_MSGRINGS; i++)
 		d->shared.commonrings[i] = &rings[i];
@@ -604,7 +715,12 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *d)
 	d->shared.max_flowrings = 1;
 	return 0;
 }
-#define brcmf_pcie_init_scratchbuffers(d) 0
+static int brcmf_pcie_init_scratchbuffers(struct brcmf_pciedev_info *d)
+{
+	assert(!ram_error && !irq_error && !dl_error);
+	assert(d->irq_allocated && d->shared.flowrings);
+	return 0;
+}
 #define kzalloc_objs(obj, count) calloc(count, sizeof(obj))
 #define init_waitqueue_head(q) ((void)0)
 #define brcmf_attach(dev) 0
@@ -615,11 +731,25 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *d,
 					const struct firmware *signature,
 					void *data, u32 len)
 {
+	(void)len;
 	assert(!ram_error && !irq_error && !code_puts && !sig_puts && !nvram_puts);
 	release_firmware(fw);
 	release_firmware(signature);
 	brcmf_fw_nvram_free(data);
-	return download_error;
+	if (race_mode) {
+		atomic_store(&race_in_download, true);
+		/* Keep reading d->ci while brcmf_pcie_remove() runs concurrently. */
+		for (int i = 0; i < 200; i++) {
+			volatile u32 rev = d->ci->cc.rev;
+			(void)rev;
+			if (atomic_load(&race_allow_exit))
+				break;
+			usleep(1000);
+		}
+		assert(d->ci->cc.rev == 68);
+		atomic_store(&race_download_done, true);
+	}
+	return dl_error;
 }
 
 static void (*fw_callback)(struct device *, int, struct brcmf_fw_request *);
@@ -641,6 +771,14 @@ static int find_event(enum ev_kind k)
 	for (unsigned i = 0; i < log_n; i++)
 		if (log_ev[i].kind == k)
 			return (int)i;
+	return -1;
+}
+
+static int find_last_event(enum ev_kind k)
+{
+	for (int i = (int)log_n - 1; i >= 0; i--)
+		if (log_ev[i].kind == k)
+			return i;
 	return -1;
 }
 
@@ -710,6 +848,8 @@ static void check_remove(u32 cc_rev, bool has_ci)
 	};
 
 	reset_log();
+	init_completion(&devinfo.fw_done);
+	complete_all(&devinfo.fw_done);
 	pdev.dev.drvdata = &bus;
 	brcmf_pcie_remove(&pdev);
 
@@ -723,9 +863,16 @@ static void check_remove(u32 cc_rev, bool has_ci)
 	assert(idx_detach >= 0);
 
 	if (has_ci) {
+		int idx_passive = find_event(EV_SET_PASSIVE);
 		int idx_wd = find_event(EV_WD_WRITE);
-		assert(idx_wd >= 0);
+		int idx_wd_last = find_last_event(EV_WD_WRITE);
+		int idx_rel = find_event(EV_SRPWR_RELEASE);
+		assert(idx_passive >= 0 && idx_wd >= 0 && idx_rel >= 0);
+		assert(idx_msi < idx_passive);
+		assert(idx_passive < idx_wd);
 		assert(idx_msi < idx_wd);
+		assert(idx_wd_last >= idx_wd && idx_wd_last < idx_rel);
+		assert(idx_rel < idx_detach);
 		assert(idx_wd < idx_detach);
 		assert(aspm_reset_depth == 0 && aspm_reset_begins == 1 && aspm_reset_ends == 1);
 		if (cc_rev < 65)
@@ -740,6 +887,8 @@ static void check_remove(u32 cc_rev, bool has_ci)
 		}
 	} else {
 		assert(find_event(EV_WD_WRITE) < 0);
+		assert(find_event(EV_SET_PASSIVE) < 0);
+		assert(find_event(EV_SRPWR_RELEASE) < 0);
 	}
 }
 
@@ -752,6 +901,9 @@ static void check_enable_ownership(void)
 	struct brcmf_bus bus = { .bus_priv.pcie = &link, .msgbuf = &msgbuf };
 
 	reset_log();
+	/* This resource-only case has no asynchronous firmware request. */
+	init_completion(&info.fw_done);
+	complete_all(&info.fw_done);
 	assert(!pdev.enable_cnt);
 	assert(brcmf_pcie_buscoreprep(&info) == -EIO);
 	brcmf_pcie_release_resource(&info);
@@ -795,6 +947,10 @@ static void check_reset(u32 cc_rev, enum retry_case retry)
 		.ci = &chip,
 		.reginfo = &reginfo,
 		.irq_allocated = true,
+		.shared = { .console = { .base_addr = 0x1234 } },
+		.clm_fw = &clm,
+		.txcap_fw = &txcap,
+		.skip_reset_vector = true,
 	};
 	struct brcmf_pciedev buspub = { .devinfo = &devinfo };
 	struct brcmf_bus bus = {
@@ -804,6 +960,9 @@ static void check_reset(u32 cc_rev, enum retry_case retry)
 	};
 
 	reset_log();
+	init_completion(&devinfo.fw_done);
+	complete_all(&devinfo.fw_done);
+	clm_puts = txcap_puts = 0;
 	pdev.dev.drvdata = &bus;
 	devinfo.setup_complete = devinfo.fw_dead = devinfo.reset_wanted = true;
 	transient = retry != NO_RETRY;
@@ -816,15 +975,25 @@ static void check_reset(u32 cc_rev, enum retry_case retry)
 
 	assert(!devinfo.irq_allocated);
 	assert(!pdev.msi_enabled);
+	assert(devinfo.shared.console.base_addr == 0);
+	assert(!devinfo.clm_fw && !devinfo.txcap_fw);
+	assert(!devinfo.skip_reset_vector);
+	assert(clm_puts == 1 && txcap_puts == 1);
 
 	int idx_msi = find_event(EV_DISABLE_MSI);
+	int idx_passive_pre = find_event(EV_SET_PASSIVE);
 	int idx_wd = find_event(EV_WD_WRITE);
+	int idx_wd_last = find_last_event(EV_WD_WRITE);
+	int idx_passive_post = find_last_event(EV_SET_PASSIVE);
 	int idx_detach = find_event(EV_DETACH);
 	int idx_fw = find_event(EV_FW_REQ);
 
-	assert(idx_msi >= 0 && idx_wd >= 0 && idx_detach >= 0 && idx_fw >= 0);
-	assert(idx_msi < idx_wd);
-	assert(idx_wd < idx_detach);
+	assert(idx_msi >= 0 && idx_passive_pre >= 0 && idx_wd >= 0 &&
+	       idx_passive_post >= 0 && idx_detach >= 0 && idx_fw >= 0);
+	assert(idx_msi < idx_passive_pre);
+	assert(idx_passive_pre < idx_wd);
+	assert(idx_wd_last < idx_passive_post);
+	assert(idx_passive_post < idx_detach);
 	assert(idx_detach < idx_fw);
 	assert(aspm_reset_depth == 0 && aspm_reset_begins == 1 && aspm_reset_ends == 1);
 	assert(pdev.lnkctl == (PCI_EXP_LNKCTL_CLKREQ_EN | PCI_EXP_LNKCTL_ASPM_L1));
@@ -848,7 +1017,9 @@ static void check_reset(u32 cc_rev, enum retry_case retry)
 		assert(pdev.msi_writes == 1 && pdev.msi_reads == 2 && pdev.msi_control == 0x80);
 	assert(lnkctl_reads == (retry == SAVE ? 1 : 2));
 	assert(lnkctl_writes == (retry == LINK_WRITE ? 2 : 1));
-	assert(!pdev.no_master && !pdev.state_saved && !chip_passives);
+	/* Even a transient config-space retry has one passive transition
+	 * before and one after reset. Neither transition belongs in the retry. */
+	assert(!pdev.no_master && !pdev.state_saved && chip_passives == 2);
 	assert(!devinfo.setup_complete && !devinfo.setup_failed && !devinfo.reset_wanted);
 	assert(devinfo.fw_dead && fw_callback == brcmf_pcie_setup);
 
@@ -870,30 +1041,46 @@ static void check_reset(u32 cc_rev, enum retry_case retry)
 	free(msgbuf.flowrings);
 }
 
+static void init_fw_req(struct brcmf_fw_request *req)
+{
+	memset(req, 0, sizeof(*req));
+	req->items[BRCMF_PCIE_FW_CODE].binary = &code;
+	req->items[BRCMF_PCIE_FW_SIG].binary = &sig;
+	req->items[BRCMF_PCIE_FW_NVRAM].nv_data.data = &nvram;
+	req->items[BRCMF_PCIE_FW_CLM].binary = &clm;
+	req->items[BRCMF_PCIE_FW_TXCAP].binary = &txcap;
+}
+
 static void check_setup(int ram, int irq)
 {
 	struct pci_dev pdev = {};
+	struct brcmf_pub drvr = {};
 	struct brcmf_pciedev_info info = { .pdev = &pdev };
 	struct brcmf_pciedev link = { .devinfo = &info };
-	struct brcmf_bus bus = { .bus_priv.pcie = &link, .setup_running = true };
-	struct brcmf_fw_request req = {};
+	struct brcmf_bus bus = {
+		.drvr = &drvr,
+		.bus_priv.pcie = &link,
+		.setup_running = true,
+	};
+	struct brcmf_fw_request req;
 
 	pdev.dev.drvdata = &bus;
-	req.items[BRCMF_PCIE_FW_CODE].binary = &code;
-	req.items[BRCMF_PCIE_FW_SIG].binary = &sig;
-	req.items[BRCMF_PCIE_FW_NVRAM].nv_data.data = &nvram;
-	req.items[BRCMF_PCIE_FW_CLM].binary = &clm;
-	req.items[BRCMF_PCIE_FW_TXCAP].binary = &txcap;
-	download_error = -ETIMEDOUT;
+	init_completion(&info.fw_done);
+	init_fw_req(&req);
+	pci_present = true;
 	ram_error = ram;
 	irq_error = irq;
-	code_puts = sig_puts = nvram_puts = crashes = unbinds = 0;
+	dl_error = -ENODEV;
+	code_puts = sig_puts = nvram_puts = crashes = unbinds = retry_resets = 0;
+	unbind_saw_fw_done = false;
+	dev_refs = 0;
 	brcmf_pcie_setup(&pdev.dev, 0, &req);
-	assert(info.setup_failed && unbinds == 1);
+	assert(info.setup_failed && unbinds == 1 && retry_resets == 0);
+	assert(unbind_saw_fw_done && dev_refs == 0);
 	/* No reset may start while the driver is unbound. */
 	assert(bus.setup_running);
 	assert(info.clm_fw == &clm && info.txcap_fw == &txcap);
-	assert(crashes == (!ram && !irq));
+	assert(crashes == 0);
 	assert(code_puts == 1 && sig_puts == 1 && nvram_puts == 1);
 }
 
@@ -950,7 +1137,7 @@ static void check_deferred_reset(enum recovery_case scenario)
 		.lnkctl = scenario == LINK_OUTAGE ? 0xffff : PCI_EXP_LNKCTL_ASPM_L1,
 		.outage = scenario == RETRY_AWAKE || scenario == RETRY_SUSPEND,
 	};
-	struct brcmf_pcie_reginfo regs = {};
+	struct brcmf_pcie_reginfo regs = { .mailboxint = 0x10, .mailboxmask = 0x14 };
 	struct brcmf_chip chip = { .cc.rev = 68, .pcie2.rev = 66 };
 	struct brcmf_pciedev_info info = {
 		.pdev = &pdev, .ci = &chip, .reginfo = &regs,
@@ -964,6 +1151,9 @@ static void check_deferred_reset(enum recovery_case scenario)
 	struct brcmf_bus bus = { .msgbuf = &msgbuf, .bus_priv.pcie = &link, .drvr = &drvr };
 
 	reset_log();
+	init_completion(&info.fw_done);
+	complete_all(&info.fw_done);
+	pci_present = true;
 	tracking = &pdev;
 	pdev.dev.drvdata = &bus;
 	pci_save_error = scenario == LINK_OUTAGE ? 0 : -EIO;
@@ -971,12 +1161,17 @@ static void check_deferred_reset(enum recovery_case scenario)
 	assert(find_event(EV_WD_WRITE) < 0 && find_event(EV_FW_REQ) < 0);
 	assert(find_event(EV_DETACH) < 0 && !reset_work_cancelled);
 	assert(!aspm_reset_depth && aspm_reset_begins == 1 && aspm_reset_ends == 1);
-	assert(pdev.no_master && !chip_passives && !pdev.state_saved);
+	assert(pdev.no_master && !pdev.state_saved);
+	assert(find_event(EV_SET_PASSIVE) >= 0);
+	assert(find_event(EV_SET_PASSIVE) == find_last_event(EV_SET_PASSIVE));
 	assert(info.setup_failed && !info.setup_complete && bus.setup_running);
+	assert(completion_done(&info.fw_done));
 	assert(pci_saves == (scenario == LINK_OUTAGE ? 1 : 3));
 	assert(lnkctl_reads == (scenario == LINK_OUTAGE ? 3 : 0) && !lnkctl_writes);
 	assert(pending == &info.reset_retry_work && info.reset_retry_ms == 250);
-	assert(!pdev.msi_enabled && pdev.firmware_alive && pdev.rx_mapped);
+	assert(!pdev.msi_enabled && pdev.rx_mapped);
+	if (pdev.outage)
+		assert(pdev.firmware_alive && pdev.hw_master && pdev.dma_routed);
 	if (scenario != LINK_OUTAGE)
 		assert(pdev.msi_control & PCI_MSI_FLAGS_ENABLE);
 	if (scenario == RETRY_SUSPEND) {
@@ -1014,12 +1209,18 @@ static void check_deferred_reset(enum recovery_case scenario)
 		assert(!pending && reset_work_cancelled && !reset_queued);
 		assert(pdev.enable_cnt == (scenario == SHUTDOWN));
 		assert(!fw_callback);
+		if (scenario == REMOVE) {
+			assert(find_event(EV_SRPWR_RELEASE) > find_last_event(EV_WD_WRITE));
+			assert(find_event(EV_SRPWR_RELEASE) < find_event(EV_DETACH));
+		}
+		tracking = NULL;
 		return;
 	}
 	if (scenario == DISCONNECTED) {
 		pdev.disconnected = true;
 		run_retry();
 		assert(!pending && !reset_queued && !fw_callback && !pdev.dev.locked);
+		tracking = NULL;
 		return;
 	}
 	if (scenario == LOCK_BUSY) {
@@ -1040,6 +1241,7 @@ static void check_deferred_reset(enum recovery_case scenario)
 		assert(reset_queued && run_reset(&pdev) == -EIO);
 		assert(pending && !fw_callback && info.setup_failed && bus.setup_running);
 		assert(!detached_state && pdev.rx_mapped && !pdev.hw_master);
+		assert(completion_done(&info.fw_done));
 		pdev.master_stuck = false;
 		pci_save_error = 0;
 	}
@@ -1048,16 +1250,18 @@ static void check_deferred_reset(enum recovery_case scenario)
 	assert(run_reset(&pdev) == 0);
 	assert(!reset_work_cancelled && !info.reset_retry_ms);
 	assert(find_event(EV_WD_WRITE) >= 0 && find_event(EV_WD_WRITE) < find_event(EV_DETACH));
+	assert(find_last_event(EV_WD_WRITE) < find_last_event(EV_SET_PASSIVE));
+	assert(find_last_event(EV_SET_PASSIVE) < find_event(EV_DETACH));
 	assert(!pdev.firmware_alive && !pdev.rx_mapped && pdev.hw_master && pdev.dma_routed);
 	if (scenario != LINK_OUTAGE)
 		assert(pdev.msi_writes == (scenario == MSI_STUCK ? 2 : 1) && pdev.msi_control == 0x80);
 	assert(pdev.dev.drvdata == &bus && fw_callback == brcmf_pcie_setup);
 	assert(pdev.enable_cnt == 1 && info.pci_enabled && !pdev.no_master);
-	fw_req_stub.items[BRCMF_PCIE_FW_CODE].binary = &code;
-	fw_req_stub.items[BRCMF_PCIE_FW_SIG].binary = &sig;
-	fw_req_stub.items[BRCMF_PCIE_FW_NVRAM].nv_data.data = &nvram;
+	assert(!completion_done(&info.fw_done));
+	init_fw_req(&fw_req_stub);
 	code_puts = sig_puts = nvram_puts = download_error = 0;
 	fw_callback(&pdev.dev, 0, &fw_req_stub);
+	assert(completion_done(&info.fw_done));
 	assert(info.setup_complete && !info.setup_failed && !bus.setup_running);
 	assert(!info.fw_dead && info.irq_allocated && pdev.msi_enabled && msgbuf.flowrings);
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
@@ -1068,6 +1272,289 @@ static void check_deferred_reset(enum recovery_case scenario)
 	assert(!brcmf_pcie_pm_enter_D3(&pdev.dev));
 	assert(prepared == 1 && suspended == 1);
 	free(msgbuf.flowrings);
+	tracking = NULL;
+}
+
+static void check_setup_timeout(void)
+{
+	struct pci_dev pdev = {};
+	struct brcmf_pub drvr = {};
+	struct brcmf_pciedev_info info = { .pdev = &pdev };
+	struct brcmf_pciedev link = { .devinfo = &info };
+	struct brcmf_bus bus = {
+		.drvr = &drvr,
+		.bus_priv.pcie = &link,
+		.setup_running = true,
+	};
+	struct brcmf_fw_request req;
+
+	reset_log();
+	pdev.dev.drvdata = &bus;
+	init_completion(&info.fw_done);
+	init_fw_req(&req);
+	pci_present = true;
+	ram_error = irq_error = 0;
+	download_error = -ETIMEDOUT;
+	info.crash_budget.count = BRCMF_PCIE_RECOVERY_MAX;
+	info.crash_budget.window = jiffies;
+	code_puts = sig_puts = nvram_puts = crashes = unbinds = retry_resets = 0;
+	unbind_saw_fw_done = false;
+	dev_refs = 0;
+	brcmf_pcie_setup(&pdev.dev, 0, &req);
+	assert(info.setup_failed && unbinds == 1 && retry_resets == 0);
+	assert(unbind_saw_fw_done && dev_refs == 0 && completion_done(&info.fw_done));
+	assert(bus.setup_running);
+	assert(info.clm_fw == &clm && info.txcap_fw == &txcap);
+	assert(crashes == 1);
+	assert(code_puts == 1 && sig_puts == 1 && nvram_puts == 1);
+}
+
+static void check_setup_retry_budget(void)
+{
+	struct pci_dev pdev = { .irq = 42 };
+	struct brcmf_pcie_reginfo regs = { .mailboxint = 0x10, .mailboxmask = 0x14 };
+	struct brcmf_pub drvr = {};
+	struct brcmf_pciedev_info info = { .pdev = &pdev, .reginfo = &regs };
+	struct brcmf_pciedev link = { .devinfo = &info };
+	struct brcmf_bus bus = {
+		.drvr = &drvr,
+		.bus_priv.pcie = &link,
+		.setup_running = true,
+	};
+	struct brcmf_fw_request req;
+
+	reset_log();
+	pdev.dev.drvdata = &bus;
+	init_completion(&info.fw_done);
+	pci_present = true;
+	ram_error = 0;
+	irq_error = 0;
+	dl_error = -ENODEV;
+	crashes = unbinds = retry_resets = 0;
+
+	/* Retries consume the crash budget instead of unbinding on first failure. */
+	for (unsigned i = 1; i <= BRCMF_PCIE_RECOVERY_MAX; i++) {
+		bus.setup_running = true;
+		info.setup_failed = false;
+		info.reset_wanted = false;
+		info.state = BRCMFMAC_PCIE_STATE_UP;
+		info.irq_ready = true;
+		reinit_completion(&info.fw_done);
+		code_puts = sig_puts = nvram_puts = 0;
+		init_fw_req(&req);
+		jiffies += 10 * HZ;
+		brcmf_pcie_setup(&pdev.dev, 0, &req);
+		assert(!info.setup_failed && unbinds == 0);
+		assert(!bus.setup_running);
+		assert(completion_done(&info.fw_done));
+		assert(retry_resets == i && crashes == i);
+		assert(info.fw_dead && info.reset_wanted);
+		assert(info.state == BRCMFMAC_PCIE_STATE_DOWN);
+		assert(!info.irq_ready);
+		assert(code_puts == 1 && sig_puts == 1 && nvram_puts == 1);
+		assert(info.irq_allocated && pdev.msi_enabled);
+		brcmf_pcie_release_irq(&info);
+		assert(!info.irq_allocated && !pdev.msi_enabled);
+	}
+
+	/* Exhausting the budget unbinds and keeps setup_running set. */
+	bus.setup_running = true;
+	reinit_completion(&info.fw_done);
+	unbind_saw_fw_done = false;
+	code_puts = sig_puts = nvram_puts = 0;
+	init_fw_req(&req);
+	brcmf_pcie_setup(&pdev.dev, 0, &req);
+	assert(info.setup_failed && unbinds == 1 && unbind_saw_fw_done);
+	assert(retry_resets == BRCMF_PCIE_RECOVERY_MAX);
+	assert(crashes == BRCMF_PCIE_RECOVERY_MAX + 1);
+	assert(bus.setup_running);
+	assert(code_puts == 1 && sig_puts == 1 && nvram_puts == 1);
+}
+
+static void check_setup_no_retry_guards(void)
+{
+	struct pci_dev pdev = { .irq = 42 };
+	struct brcmf_pcie_reginfo regs = { .mailboxint = 0x10, .mailboxmask = 0x14 };
+	struct brcmf_pub drvr = {};
+	struct brcmf_pciedev_info cases[4] = {};
+	struct brcmf_pciedev_info *info = &cases[0];
+	struct brcmf_pciedev link = { .devinfo = info };
+	struct brcmf_bus bus = {
+		.drvr = &drvr,
+		.bus_priv.pcie = &link,
+		.setup_running = true,
+	};
+	struct brcmf_fw_request req;
+
+	reset_log();
+	pdev.dev.drvdata = &bus;
+	ram_error = irq_error = 0;
+	for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+		cases[i].pdev = &pdev;
+		cases[i].reginfo = &regs;
+		init_completion(&cases[i].fw_done);
+	}
+
+	/* Absent PCIe device unbinds immediately without burning budget. */
+	pci_present = false;
+	dl_error = -ENODEV;
+	code_puts = sig_puts = nvram_puts = crashes = unbinds = retry_resets = 0;
+	init_fw_req(&req);
+	brcmf_pcie_setup(&pdev.dev, 0, &req);
+	assert(info->setup_failed && unbinds == 1 && retry_resets == 0);
+	assert(bus.setup_running && info->crash_budget.count == 0);
+	assert(crashes == 1);
+	assert(completion_done(&info->fw_done));
+	brcmf_pcie_release_irq(info);
+
+	/* OOM skips retry. */
+	link.devinfo = info = &cases[1];
+	bus.setup_running = true;
+	pci_present = true;
+	dl_error = -ENOMEM;
+	code_puts = sig_puts = nvram_puts = crashes = unbinds = retry_resets = 0;
+	init_fw_req(&req);
+	brcmf_pcie_setup(&pdev.dev, 0, &req);
+	assert(info->setup_failed && unbinds == 1 && retry_resets == 0);
+	assert(bus.setup_running && info->crash_budget.count == 0);
+	assert(completion_done(&info->fw_done));
+	brcmf_pcie_release_irq(info);
+
+	/* Concurrent removal refuses retry and keeps setup_running set. */
+	link.devinfo = info = &cases[2];
+	bus.setup_running = true;
+	bus.removing = true;
+	pci_present = true;
+	dl_error = -ENODEV;
+	code_puts = sig_puts = nvram_puts = crashes = unbinds = retry_resets = 0;
+	init_fw_req(&req);
+	brcmf_pcie_setup(&pdev.dev, 0, &req);
+	assert(info->setup_failed && unbinds == 1 && retry_resets == 0);
+	assert(bus.setup_running && !info->reset_wanted);
+	assert(completion_done(&info->fw_done));
+	brcmf_pcie_release_irq(info);
+
+	/* Setup entered after remove began frees fwreq, signals fw_done, skips unbind. */
+	link.devinfo = info = &cases[3];
+	info->unbinding = true;
+	bus.setup_running = true;
+	code_puts = sig_puts = nvram_puts = clm_puts = txcap_puts = crashes = unbinds = 0;
+	init_fw_req(&req);
+	brcmf_pcie_setup(&pdev.dev, 0, &req);
+	assert(info->setup_failed && unbinds == 0 && completion_done(&info->fw_done));
+	assert(code_puts == 1 && sig_puts == 1 && nvram_puts == 1 &&
+	       clm_puts == 1 && txcap_puts == 1);
+}
+
+struct race_ctx {
+	struct pci_dev *pdev;
+	struct brcmf_fw_request *req;
+};
+
+static void *race_setup_thread(void *arg)
+{
+	struct race_ctx *ctx = arg;
+
+	brcmf_pcie_setup(&ctx->pdev->dev, 0, ctx->req);
+	return NULL;
+}
+
+static void *race_release_thread(void *arg)
+{
+	(void)arg;
+	usleep(30000);
+	atomic_store(&race_allow_exit, true);
+	return NULL;
+}
+
+static void check_remove_waits_for_setup(void)
+{
+	struct brcmf_pcie_reginfo reginfo = { .mailboxint = 0x10, .mailboxmask = 0x14 };
+	struct pci_dev pdev = { .irq = 42, .msi_cap = 0x58, .msi_control = 0x80 };
+	struct brcmf_pub drvr = { 0 };
+	struct brcmf_chip *chip = calloc(1, sizeof(*chip));
+	struct brcmf_msgbuf *msgbuf = calloc(1, sizeof(*msgbuf));
+	struct brcmf_pciedev_info *devinfo = calloc(1, sizeof(*devinfo));
+	struct brcmf_pciedev *buspub = calloc(1, sizeof(*buspub));
+	struct brcmf_bus *bus = calloc(1, sizeof(*bus));
+	struct brcmf_fw_request *req = calloc(1, sizeof(*req));
+	struct race_ctx rctx = { .pdev = &pdev, .req = req };
+	pthread_t th, releaser;
+
+	assert(chip && msgbuf && devinfo && buspub && bus && req);
+	chip->cc = (struct brcmf_core){ BCMA_CORE_CHIPCOMMON, 68 };
+	chip->pcie2 = (struct brcmf_core){ BCMA_CORE_PCIE2, 66 };
+	devinfo->pdev = &pdev;
+	devinfo->ci = chip;
+	devinfo->reginfo = &reginfo;
+	init_completion(&devinfo->fw_done);
+	buspub->devinfo = devinfo;
+	bus->drvr = &drvr;
+	bus->msgbuf = msgbuf;
+	bus->bus_priv.pcie = buspub;
+	bus->setup_running = true;
+	pdev.dev.drvdata = bus;
+
+	init_fw_req(req);
+	reset_log();
+	pci_present = true;
+	ram_error = irq_error = 0;
+	dl_error = -ENODEV;
+	code_puts = sig_puts = nvram_puts = clm_puts = txcap_puts = 0;
+	crashes = unbinds = retry_resets = 0;
+	real_kfree = true;
+	race_mode = true;
+	atomic_store(&race_in_download, false);
+	atomic_store(&race_allow_exit, false);
+	atomic_store(&race_download_done, false);
+
+	assert(pthread_create(&th, NULL, race_setup_thread, &rctx) == 0);
+	while (!atomic_load(&race_in_download))
+		usleep(1000);
+
+	/* Release setup thread shortly after remove begins waiting on fw_done. */
+	assert(pthread_create(&releaser, NULL, race_release_thread, NULL) == 0);
+
+	/* ASan catches UAF/NULL-deref if remove frees ci/devinfo before setup finishes. */
+	brcmf_pcie_remove(&pdev);
+	assert(pthread_join(th, NULL) == 0);
+	assert(pthread_join(releaser, NULL) == 0);
+	assert(atomic_load(&race_download_done));
+	assert(unbinds == 0 && retry_resets == 0);
+
+	race_mode = false;
+	real_kfree = false;
+}
+
+static void check_reset_aborts_when_unbinding(void)
+{
+	struct brcmf_pcie_reginfo reginfo = { .mailboxint = 0x10, .mailboxmask = 0x14 };
+	struct brcmf_chip chip = { .cc = { BCMA_CORE_CHIPCOMMON, 68 },
+				   .pcie2 = { BCMA_CORE_PCIE2, 66 } };
+	struct pci_dev pdev = { .irq = 42, .msi_enabled = true };
+	struct brcmf_pub drvr = { 0 };
+	struct brcmf_msgbuf msgbuf = { 0 };
+	struct brcmf_pciedev_info devinfo = {
+		.state = BRCMFMAC_PCIE_STATE_UP,
+		.pdev = &pdev,
+		.ci = &chip,
+		.reginfo = &reginfo,
+		.unbinding = true,
+	};
+	struct brcmf_pciedev buspub = { .devinfo = &devinfo };
+	struct brcmf_bus bus = {
+		.drvr = &drvr,
+		.msgbuf = &msgbuf,
+		.bus_priv = { .pcie = &buspub },
+	};
+
+	reset_log();
+	init_completion(&devinfo.fw_done);
+	complete_all(&devinfo.fw_done);
+	pdev.dev.drvdata = &bus;
+	assert(brcmf_pcie_reset(&pdev.dev) == 0);
+	assert(log_n == 0);
+	assert(completion_done(&devinfo.fw_done));
 }
 
 static void check_reset_failures(void)
@@ -1099,6 +1586,8 @@ static void check_reset_failures(void)
 	};
 
 	pdev.dev.drvdata = &bus;
+	init_completion(&devinfo.fw_done);
+	complete_all(&devinfo.fw_done);
 	/* Older chip (!fn_reset) masks L1 when parent lacks L1 while preserving CLKREQ_EN. */
 	reset_log();
 	chip.cc.rev = 54;
@@ -1109,6 +1598,8 @@ static void check_reset_failures(void)
 	assert(brcmf_pcie_reset(&pdev.dev) == 0);
 	assert(aspm_reset_depth == 0 && aspm_reset_begins == 1 && aspm_reset_ends == 1);
 	assert(pdev.lnkctl == PCI_EXP_LNKCTL_CLKREQ_EN);
+	assert(fw_callback == brcmf_pcie_setup && !completion_done(&devinfo.fw_done));
+	complete_all(&devinfo.fw_done);
 
 	/*
 	 * PCIe core rev <= 13: valid indirect CONFIGDATA refresh replays all
@@ -1137,6 +1628,8 @@ static void check_reset_failures(void)
 	assert(pcie2_cfg_reads == 11 && pcie2_cfg_writes == 11 && !pcie2_cfg_wrote_bad);
 	assert(aspm_reset_depth == 0 && aspm_reset_begins == 1 && aspm_reset_ends == 1);
 	assert(pdev.lnkctl == (PCI_EXP_LNKCTL_CLKREQ_EN | PCI_EXP_LNKCTL_ASPM_L1));
+	assert(fw_callback == brcmf_pcie_setup && !completion_done(&devinfo.fw_done));
+	complete_all(&devinfo.fw_done);
 
 	/*
 	 * PCIe core rev <= 13: invalid U32_MAX control register read aborts
@@ -1171,7 +1664,12 @@ static void check_reset_failures(void)
 	assert(!aspm_policy_reopened && (pdev.lnkctl & PCI_EXP_LNKCTL_ASPMC) == 0);
 	assert(devinfo.saved_aspmc_valid && devinfo.saved_aspmc == PCI_EXP_LNKCTL_ASPM_L1);
 	assert(aspm_reset_depth == 0 && aspm_reset_begins == 1 && aspm_reset_ends == 1);
-	assert(pdev.no_master && chip_passives == 1 && devinfo.setup_failed && !bus.setup_running);
+	assert(pdev.no_master && devinfo.setup_failed && !bus.setup_running);
+	assert(find_event(EV_SET_PASSIVE) >= 0);
+	assert(find_event(EV_SET_PASSIVE) < find_event(EV_WD_WRITE));
+	assert(find_last_event(EV_WD_WRITE) < find_last_event(EV_SET_PASSIVE));
+	assert(find_last_event(EV_SET_PASSIVE) < find_event(EV_DETACH));
+	assert(completion_done(&devinfo.fw_done) && !fw_callback);
 
 	/*
 	 * R10-18 / R10-19 #12: Subsequent verified full rev-13 reinitialization
@@ -1200,6 +1698,8 @@ static void check_reset_failures(void)
 	assert(aspm_policy_reopened && !devinfo.saved_aspmc_valid);
 	assert(pdev.lnkctl == (PCI_EXP_LNKCTL_CLKREQ_EN | PCI_EXP_LNKCTL_ASPM_L1));
 	assert(aspm_reset_depth == 0 && aspm_reset_begins == 1 && aspm_reset_ends == 1);
+	assert(fw_callback == brcmf_pcie_setup && !completion_done(&devinfo.fw_done));
+	complete_all(&devinfo.fw_done);
 
 	/*
 	 * R10-18: Successful Broadcom reset clears ONLY driver-originated
@@ -1226,6 +1726,7 @@ static void check_reset_failures(void)
 	pcie2_cfg_regs[BRCMF_PCIE_CFGREG_PML1_SUB_CTRL1 >> 2] = 0xffffffffU;
 	assert(brcmf_pcie_reset(&pdev.dev) == -EIO);
 	assert(aspm_driver_failed && aspm_recovery_failed);
+	assert(completion_done(&devinfo.fw_done) && !fw_callback);
 	log_n = 0;
 	aspm_reset_begins = 0;
 	aspm_reset_ends = 0;
@@ -1244,6 +1745,8 @@ static void check_reset_failures(void)
 	assert(!aspm_driver_failed && aspm_driver_clear_failed_calls == 1);
 	assert(aspm_recovery_failed && !aspm_policy_reopened);
 	assert((pdev.lnkctl & PCI_EXP_LNKCTL_ASPM_L1) == 0);
+	assert(fw_callback == brcmf_pcie_setup && !completion_done(&devinfo.fw_done));
+	complete_all(&devinfo.fw_done);
 }
 
 int main(void)
@@ -1264,8 +1767,12 @@ int main(void)
 	check_reset_failures();
 	check_setup(-EINVAL, 0);
 	check_setup(0, -EIO);
-	check_setup(0, 0);
-	printf("26/26 brcmf PCIe enable, reset, remove, firmware setup and PM controls PASS\n");
+	check_setup_timeout();
+	check_setup_retry_budget();
+	check_setup_no_retry_guards();
+	check_remove_waits_for_setup();
+	check_reset_aborts_when_unbinding();
+	printf("30/30 brcmf PCIe enable, reset, remove, firmware setup, retry and PM controls PASS\n");
 	return 0;
 }
 '''
@@ -1276,10 +1783,25 @@ def main():
     parser.add_argument('--out', type=Path)
     parser.add_argument(
         '--mutation',
-        choices=['remove-irq-after-reset', 'reset-irq-after-reset', 'remove-reset-after-detach'],
+        choices=[
+            'remove-irq-after-reset',
+            'reset-irq-after-reset',
+            'remove-reset-after-detach',
+            'remove-no-passive',
+            'remove-no-srpwr-release',
+            'reset-no-pre-passive',
+            'reset-no-passive',
+            'setup-no-retry',
+            'setup-retry-absent',
+            'setup-retry-enomem',
+            'remove-no-fw-wait',
+            'setup-unbind-before-done',
+            'reset-no-unbinding-check',
+        ],
     )
     args = parser.parse_args()
     source = PCIE.read_text()
+    header = PCIE_H.read_text()
 
     cfgreg_valid = function(source, 'brcmf_pcie_cfgreg_val_valid')
     reset_device = function(source, 'brcmf_pcie_check_msi_disabled')
@@ -1296,6 +1818,9 @@ def main():
     recovery = function(source, 'brcmf_pcie_reset_retry_work')
     pcie_remove = function(source, 'brcmf_pcie_shutdown')
     pcie_remove += function(source, 'brcmf_pcie_remove')
+    setup_done = function(source, 'brcmf_pcie_setup_done')
+    setup_retry = function(source, 'brcmf_pcie_setup_retry')
+    pcie_setup = function(source, 'brcmf_pcie_setup')
 
     if args.mutation == 'remove-irq-after-reset':
         assert '\tbrcmf_pcie_release_irq(devinfo);\n' in pcie_remove
@@ -1328,11 +1853,71 @@ def main():
             '\tbrcmf_detach(&pdev->dev);\n' + anchor,
             1,
         )
+    elif args.mutation == 'remove-no-passive':
+        assert '\t\tbrcmf_chip_set_passive(devinfo->ci);\n' in pcie_remove
+        pcie_remove = pcie_remove.replace('\t\tbrcmf_chip_set_passive(devinfo->ci);\n', '', 1)
+    elif args.mutation == 'remove-no-srpwr-release':
+        assert '\tbrcmf_chip_srpwr_release(devinfo->ci);\n' in pcie_remove
+        pcie_remove = pcie_remove.replace('\tbrcmf_chip_srpwr_release(devinfo->ci);\n', '', 1)
+    elif args.mutation == 'reset-no-pre-passive':
+        assert pcie_reset.count('\t\tbrcmf_chip_set_passive(devinfo->ci);\n') >= 2
+        pcie_reset = pcie_reset.replace('\t\tbrcmf_chip_set_passive(devinfo->ci);\n', '', 1)
+    elif args.mutation == 'reset-no-passive':
+        needle = '\t\tbrcmf_chip_set_passive(devinfo->ci);\n'
+        idx = pcie_reset.rfind(needle)
+        assert idx >= 0
+        pcie_reset = pcie_reset[:idx] + pcie_reset[idx + len(needle):]
+    elif args.mutation == 'setup-no-retry':
+        old = (
+            '\t\t\tif (ret != -ENOMEM && brcmf_pcie_setup_retry(devinfo, bus)) {\n'
+            '\t\t\t\tcomplete_all(&devinfo->fw_done);\n'
+            '\t\t\t\treturn;\n'
+            '\t\t\t}\n'
+        )
+        assert old in pcie_setup
+        pcie_setup = pcie_setup.replace(old, '', 1)
+    elif args.mutation == 'setup-retry-absent':
+        old = '\tif (!pci_device_is_present(devinfo->pdev) ||\n\t    apple_radio_sleep_owned(dev))\n'
+        assert old in setup_retry
+        setup_retry = setup_retry.replace(old, '\tif (apple_radio_sleep_owned(dev))\n', 1)
+    elif args.mutation == 'setup-retry-enomem':
+        old = '\t\t\tif (ret != -ENOMEM && brcmf_pcie_setup_retry(devinfo, bus)) {\n'
+        assert old in pcie_setup
+        pcie_setup = pcie_setup.replace(old, '\t\t\tif (brcmf_pcie_setup_retry(devinfo, bus)) {\n', 1)
+    elif args.mutation == 'remove-no-fw-wait':
+        old = '\twait_for_completion(&devinfo->fw_done);\n'
+        assert old in pcie_remove
+        pcie_remove = pcie_remove.replace(old, '', 1)
+    elif args.mutation == 'setup-unbind-before-done':
+        old = (
+            '\tcomplete_all(&devinfo->fw_done);\n'
+            '\tif (unbind) {\n'
+            '\t\tdevice_release_driver(dev);\n'
+            '\t\tput_device(dev);\n'
+            '\t}\n'
+        )
+        assert old in pcie_setup
+        pcie_setup = pcie_setup.replace(
+            old,
+            '\tif (unbind) {\n'
+            '\t\tdevice_release_driver(dev);\n'
+            '\t\tput_device(dev);\n'
+            '\t}\n'
+            '\tcomplete_all(&devinfo->fw_done);\n',
+            1,
+        )
+    elif args.mutation == 'reset-no-unbinding-check':
+        old = '\tif (READ_ONCE(devinfo->unbinding))\n\t\treturn 0;\n'
+        assert old in pcie_reset
+        pcie_reset = pcie_reset.replace(old, '', 1)
 
-    items = re.findall(r'^#define BRCMF_PCIE_FW_(?:CODE|NVRAM|CLM|TXCAP|SIG)\s+\d+$',
-                       source, re.M)
-    setup = '\n'.join(items) + '\n' + function(source, 'brcmf_pcie_setup_done')
-    setup += function(source, 'brcmf_pcie_setup')
+    items = re.findall(
+        r'^#define BRCMF_PCIE_(?:FW_(?:CODE|NVRAM|CLM|TXCAP|SIG)|RECOVERY_(?:MAX|WINDOW_S))\s+\d+$',
+        source,
+        re.M,
+    )
+    budget = function(header, 'brcmf_pcie_recovery_budget_take')
+    setup = '\n'.join(items) + '\n' + budget + setup_done + setup_retry + pcie_setup
     code = (PREFIX + resource + setup + cfgreg_valid + reset_device + release_irq +
             pcie_reset + pcie_remove + recovery + prepare + TESTS)
 
@@ -1342,7 +1927,7 @@ def main():
         cfile.write_text(code)
         exe = out / 'controls'
         subprocess.run(
-            ['clang', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined',
+            ['clang', '-std=gnu11', '-O1', '-g', '-pthread', '-fsanitize=address,undefined',
              '-fno-sanitize-recover=all', str(cfile), '-o', str(exe)],
             check=True,
         )

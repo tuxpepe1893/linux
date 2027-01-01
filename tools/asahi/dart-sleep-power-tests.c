@@ -133,11 +133,13 @@ static u32 apple_dart_readl(struct apple_dart *d, u32 off)
 {
 	return readl(d->regs + off);
 }
+
 #define DART_POWER_HOST_MEDIATED
 static bool apple_gl2_dma_dart_active(void)
 {
 	return gl2_active;
 }
+
 static int apple_gl2_dma_dart_writel(u32 v, void *p)
 {
 	if (refuse_flush && offset(p) == 0x80)
@@ -145,6 +147,7 @@ static int apple_gl2_dma_dart_writel(u32 v, void *p)
 	writel(v, p);
 	return 0;
 }
+
 static int apple_dart_writel_addr(struct apple_dart *d, u32 v, void *p)
 {
 	if (apple_gl2_dma_dart_active() && !d->gl2_unmediated)
@@ -152,6 +155,7 @@ static int apple_dart_writel_addr(struct apple_dart *d, u32 v, void *p)
 	writel(v, p);
 	return 0;
 }
+
 static void apple_dart_writel(struct apple_dart *d, u32 v, u32 off)
 {
 	(void)apple_dart_writel_addr(d, v, d->regs + off);
@@ -258,7 +262,8 @@ static void fresh(void)
 	critical = false;
 	writes = enabled_at = last_translation = flush_at = 0;
 	drop_offset = ~0U;
-	gl2_active = refuse_flush = false;
+	gl2_active = false;
+	refuse_flush = false;
 }
 static void power_off(void)
 {
@@ -348,7 +353,8 @@ int main(void)
 	assert(!dart.commands_gated && dart.sleep_closed && !record.verified);
 	/* A rejected flush must not complete power-off or reopen the DART. */
 	fresh();
-	gl2_active = refuse_flush = true;
+	gl2_active = true;
+	refuse_flush = true;
 	assert(!apple_dart_sleep_power_capture(&state));
 	assert(apple_dart_sleep_power_off(&record) == -EIO);
 	assert(record.result == -EIO && !state.power_off && !flush_at);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* cfg80211 driver for the Apple N1 Alpha Wi-Fi ACIPC transport. */
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
@@ -73,9 +74,15 @@
 static_assert(DATA_TX_BUFFER >= CEN_ALPHA_SCRATCH_OFFSET + CEN_ALPHA_SCRATCH_SIZE);
 static_assert(DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE <= CEN_ALPHA_WINDOW_SIZE);
 static_assert(0x540000 + DATA_TX_SLOTS * 32 <= CEN_AWDL_TR_BASE);
+static_assert(DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE <= CEN_AWDL_TX_BUF_BASE);
 static_assert(CEN_AWDL_TX_BUF_BASE +
 	      CEN_AWDL_TOTAL_TX_RINGS * CEN_AWDL_TX_RING_BUF_SPAN <=
-	      DATA_RX_BUFFER);
+	      CEN_ALPHA_WINDOW_SIZE);
+static_assert(CEN_AWDL_TX_SLOTS * 32 <= CEN_AWDL_TR_STRIDE);
+static_assert(CEN_AWDL_TX_INFLIGHT_MAX <= CEN_AWDL_TX_STALLED_MAX);
+static_assert(CEN_AWDL_TX_STALLED_MAX < CEN_AWDL_TX_SLOTS);
+static_assert((CEN_AWDL_TOTAL_TX_RINGS + 1) * CEN_AWDL_TX_STALLED_MAX <
+	      CEN_AWDL_TX_CR_SLOTS);
 static_assert(DATA_RX_BUFFER + DATA_RX_SLOTS * 4096 <= DATA_TX_BUFFER);
 static_assert(DATA_RX_SLOTS * 32 <= RING_SPAN);
 static_assert(CEN_AWDL_TR_BASE + CEN_AWDL_TOTAL_TX_RINGS * CEN_AWDL_TR_STRIDE <= TX_BUFFER);
@@ -140,7 +147,7 @@ struct centauri_wifi {
 	u16 rx_next[5], rx_head[5];
 	u16 reply_sequence, reply_status, reply_capture;
 	u32 reply_command, channels_seen, scans_done, beacons_seen;
-	bool reply_valid, registered, configured;
+	bool reply_valid, configured;
 	u8 *reply_buffer;
 	size_t reply_capacity, reply_size;
 	bool stopping;
@@ -402,7 +409,8 @@ static void report_beacon(struct centauri_wifi *wifi, const u8 *payload, size_t 
 	int number = 0, frequency, signal;
 	enum nl80211_band band = NL80211_BAND_2GHZ;
 
-	if (!wifi->registered || size < 0x60 + 36)
+	/* A scan can start before centauri_wifi_register() is done. */
+	if (!READ_ONCE(wifi->wiphy->registered) || size < 0x60 + 36)
 		return;
 	frame_size = size - 0x60;
 	frame = payload + 0x60;
@@ -719,7 +727,8 @@ static void drain_awdl_crs(struct centauri_wifi *wifi)
 			continue;
 		head = index_read(wifi, 0, vec);
 		tail = index_read(wifi, 2, vec);
-		if (head >= 1024 || tail >= 1024) {
+		if (head >= CEN_AWDL_TX_CR_SLOTS ||
+		    tail >= CEN_AWDL_TX_CR_SLOTS) {
 			wifi->data_tx_bad++;
 			continue;
 		}
@@ -737,7 +746,7 @@ static void drain_awdl_crs(struct centauri_wifi *wifi)
 							  get_unaligned_le16(entry + 9),
 							  entry[1], entry[12]);
 			}
-			tail = (tail + 1) % 1024;
+			tail = (tail + 1) % CEN_AWDL_TX_CR_SLOTS;
 			done = true;
 		}
 		if (done) {
@@ -788,6 +797,8 @@ static void drain_data_rx(struct centauri_wifi *wifi)
 	 */
 	if (processed >= DATA_RX_BUDGET)
 		centauri_wifi_kick(wifi->control);
+	/* Only now: this runs the stack, and the firmware waits for buffers. */
+	centauri_awdl_rx_flush(wifi->awdl);
 	if (!skb_queue_empty(&frames)) {
 		struct sk_buff *skb;
 		bool unicast = false;
@@ -2538,6 +2549,15 @@ static int connect_state_check(bool stopping, bool configured, bool connecting,
 	return 0;
 }
 
+/* cfg80211 waits for the result of a join: tell it that there is none. */
+static void report_connect_timeout(struct centauri_wifi *wifi)
+{
+	KUNIT_STATIC_STUB_REDIRECT(report_connect_timeout, wifi);
+	cfg80211_connect_timeout(wifi->netdev, wifi->bssid, wifi->request_ie,
+				 wifi->request_ie_size, GFP_KERNEL,
+				 NL80211_TIMEOUT_UNSPECIFIED);
+}
+
 static void cancel_connect_locked(struct centauri_wifi *wifi)
 {
 	bool roam;
@@ -2550,9 +2570,7 @@ static void cancel_connect_locked(struct centauri_wifi *wifi)
 	WRITE_ONCE(wifi->connected, false);
 	wifi->mic_failure_pending = 0;
 	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
-	cfg80211_connect_timeout(wifi->netdev, wifi->bssid, wifi->request_ie,
-				 wifi->request_ie_size, GFP_KERNEL,
-				 NL80211_TIMEOUT_UNSPECIFIED);
+	report_connect_timeout(wifi);
 	if (connect_needs_disconnect(roam, WLAN_STATUS_UNSPECIFIED_FAILURE)) {
 		netif_carrier_off(wifi->netdev);
 		cfg80211_disconnected(wifi->netdev, WLAN_REASON_DEAUTH_LEAVING,
@@ -3211,10 +3229,7 @@ static void connect_worker(struct work_struct *work)
 		"Wi-Fi authentication result: rc=%d command_status=%u event_status=%u complete_event=%d\n",
 		ret, command_status, wifi->connect_status, wifi->connect_event);
 	if (ret == -ECANCELED || ret == -ETIMEDOUT)
-		cfg80211_connect_timeout(wifi->netdev, wifi->bssid,
-					 wifi->request_ie,
-					 wifi->request_ie_size, GFP_KERNEL,
-					 NL80211_TIMEOUT_UNSPECIFIED);
+		report_connect_timeout(wifi);
 	else
 		cfg80211_connect_bss(wifi->netdev, wifi->bssid,
 				     status == WLAN_STATUS_SUCCESS ?
@@ -4444,7 +4459,7 @@ static int wifi_resume(struct wiphy *wiphy)
 	mutex_lock(&wifi->lock);
 	wifi->wowlan_armed = false;
 	wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
-	report = wifi->wow_wakeup_valid && wifi->registered;
+	report = wifi->wow_wakeup_valid;
 	if (report) {
 		wakeup = wifi->wow_wakeup;
 		wifi->wow_wakeup_valid = false;
@@ -4856,7 +4871,7 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		/* Interface 1 TX completions (78) and type 7 events (79). */
 		vector = id == 78 ? 194 : 195;
 		offset = id == 78 ? 0x280000 : 0x2a0000;
-		size = 1024;
+		size = CEN_AWDL_TX_CR_SLOTS;
 		bit = id == 78 ? 7 : 8;
 		doorbell = 18;
 		irq = id == 78 ? 4 : 7;
@@ -5590,20 +5605,6 @@ int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps 
 		goto failed;
 	}
 	bands_init(wifi);
-	ret = wiphy_register(wifi->wiphy);
-	if (ret)
-		goto failed;
-	wifi->registered = true;
-	debugfs_create_blob("hw_channels", 0400, wifi->wiphy->debugfsdir,
-			    &wifi->hw_channels_blob);
-	debugfs_create_blob("system_caps", 0400, wifi->wiphy->debugfsdir,
-			    &wifi->system_caps_blob);
-	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
-			    &data_stats_fops);
-	wiphy_lock(wifi->wiphy);
-	channels_apply(wifi);
-	wiphy_unlock(wifi->wiphy);
-	wifi_hint_country(wifi);
 	wifi->wdev.wiphy = wifi->wiphy;
 	wifi->wdev.iftype = NL80211_IFTYPE_STATION;
 	wifi->wdev.netdev = wifi->netdev;
@@ -5621,9 +5622,27 @@ int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps 
 	 */
 	wifi->netdev->hw_features = NETIF_F_SG;
 	wifi->netdev->features = NETIF_F_SG;
-	ret = register_netdev(wifi->netdev);
+	/*
+	 * Userspace cannot add an interface here, and iwd ignores a wiphy that
+	 * it finds without one until it is restarted: announce both together,
+	 * and wait on the firmware only after that.
+	 */
+	ret = wiphy_register_netdev(wifi->wiphy, wifi->netdev);
 	if (ret)
 		goto failed;
+	debugfs_create_blob("hw_channels", 0400, wifi->wiphy->debugfsdir,
+			    &wifi->hw_channels_blob);
+	debugfs_create_blob("system_caps", 0400, wifi->wiphy->debugfsdir,
+			    &wifi->system_caps_blob);
+	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
+			    &data_stats_fops);
+	/* As in wifi_regulatory(): a scan that already runs reads the flags. */
+	wiphy_lock(wifi->wiphy);
+	mutex_lock(&wifi->lock);
+	channels_apply(wifi);
+	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
+	wifi_hint_country(wifi);
 	dev_info(&c->pdev->dev, "cfg80211 interface %s registered\n",
 		 wifi->netdev->name);
 	wifi->data_probe_file = debugfs_create_file("data_probe", 0200, c->debug, wifi, &data_probe_ops);
@@ -5869,6 +5888,16 @@ int centauri_wifi_resume(struct centauri *c)
 		return 0;
 	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 	mutex_lock(&wifi->lock);
+	/*
+	 * A wake failed earlier, and this sleep was not announced to Alpha any
+	 * more (alpha_suspend_stopped()). It stays stopped and paused, and
+	 * pm_failed stays set for the next sleep: Alpha's registers alone may
+	 * look as if it was running.
+	 */
+	if (wifi->pm_failed && !wifi->host_sleep_sent && !wifi->transport_sleep_sent) {
+		mutex_unlock(&wifi->lock);
+		return 0;
+	}
 	ret = alpha_resume_locked(wifi);
 #ifdef CONFIG_PM
 	if (wifi->wowlan_sleep && !ret) {
@@ -6115,6 +6144,53 @@ void centauri_wifi_index_write(struct centauri_wifi *wifi, unsigned int array,
 	index_write(wifi, array, index, value);
 }
 
+/* From here on only the sleep and wake requests are sent to Alpha. */
+static void alpha_pause_transport(struct centauri_wifi *wifi)
+{
+	lockdep_assert_held(&wifi->lock);
+	mutex_lock(&wifi->fwlog_lock);
+	WRITE_ONCE(wifi->transport_paused, true);
+	mutex_unlock(&wifi->fwlog_lock);
+}
+
+/* Stop the host's own users of Alpha. Drops wifi->lock while their works finish. */
+static void alpha_pause_host(struct centauri_wifi *wifi)
+{
+	alpha_pause_transport(wifi);
+	mutex_unlock(&wifi->lock);
+	netif_tx_disable(wifi->netdev);
+	cancel_work_sync(&wifi->scan_work);
+	cancel_work_sync(&wifi->connect_work);
+	cancel_delayed_work_sync(&wifi->link_work);
+	cancel_delayed_work_sync(&wifi->ps_work);
+	atomic_set(&wifi->ps_pending, 0);
+	mutex_lock(&wifi->lock);
+}
+
+/*
+ * Get ready to sleep with an Alpha that stopped for good. There is no firmware to prepare: only
+ * the host side stops, and nothing is sent.
+ */
+static void alpha_suspend_stopped(struct centauri_wifi *wifi)
+{
+	/* A join may still be queued, or wait for a result that will not come. */
+	WRITE_ONCE(wifi->connect_abort, true);
+	mutex_lock(&wifi->lock);
+	alpha_pause_transport(wifi);
+	mutex_unlock(&wifi->lock);
+	centauri_awdl_suspend(wifi->awdl);
+	cancel_scan(wifi);
+	mutex_lock(&wifi->lock);
+	wifi->wowlan_armed = false;
+	wifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;
+	alpha_pause_host(wifi);
+	cancel_connect_locked(wifi);
+	/* Left over from an earlier sleep whose wake failed. No wake can succeed any more. */
+	wifi->host_sleep_sent = false;
+	wifi->transport_sleep_sent = false;
+	mutex_unlock(&wifi->lock);
+}
+
 static int centauri_wifi_suspend_alpha(struct centauri *c)
 {
 	struct centauri_wifi *wifi = c->wifi;
@@ -6124,6 +6200,15 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	const char *recovery_why = NULL;
 	bool busy;
 	int ret, restore;
+
+	/*
+	 * Alpha stopped and no restart will follow. Refusing would keep the
+	 * machine awake until the driver is reloaded.
+	 */
+	if (centauri_wifi_stalled(c) && !centauri_can_restart(c)) {
+		alpha_suspend_stopped(wifi);
+		return 0;
+	}
 
 	/* Refuse before AWDL is stopped, so a refused sleep keeps its session. */
 	mutex_lock(&wifi->lock);
@@ -6176,18 +6261,7 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	wifi->wowlan_sleep = wifi->connected;
 	wifi->wowlan_sleep_trigger = wifi->connected ? wifi->wowlan_armed_trigger :
 						       CEN_WOWLAN_NONE;
-	mutex_lock(&wifi->fwlog_lock);
-	WRITE_ONCE(wifi->transport_paused, true);
-	mutex_unlock(&wifi->fwlog_lock);
-	mutex_unlock(&wifi->lock);
-	netif_tx_disable(wifi->netdev);
-	cancel_work_sync(&wifi->scan_work);
-	cancel_work_sync(&wifi->connect_work);
-	cancel_delayed_work_sync(&wifi->link_work);
-	cancel_delayed_work_sync(&wifi->ps_work);
-	atomic_set(&wifi->ps_pending, 0);
-
-	mutex_lock(&wifi->lock);
+	alpha_pause_host(wifi);
 	ret = alpha_host_power(wifi, true, &host_posted);
 	if (!ret || (host_posted && ret != -EREMOTEIO))
 		wifi->host_sleep_sent = true;
@@ -6374,7 +6448,7 @@ void centauri_wifi_unregister(struct centauri *c)
 	if (wifi->netdev && wifi->netdev->reg_state == NETREG_REGISTERED)
 		unregister_netdev(wifi->netdev);
 	skb_queue_purge(&wifi->rx_gro_queue);
-	if (wifi->registered)
+	if (wifi->wiphy && wifi->wiphy->registered)
 		wiphy_unregister(wifi->wiphy);
 	/*
 	 * Netdev, wiphy, debugfs, and MSI producers are all gone; drain any

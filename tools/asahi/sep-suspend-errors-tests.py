@@ -837,7 +837,8 @@ def main():
     rpath.write_text(rust)
     cc = ['cc', '-std=gnu11', '-Wall', '-Wextra', '-Wno-unused-parameter']
     # Finish all compilation before executing controls: setup failures cannot kill mutants.
-    subprocess.run(cc + ['-c', str(cpath), '-o', str(obj)], check=True)
+    # rustc links a PIE on x86_64 even when the host cc defaults to non-PIE.
+    subprocess.run(cc + ['-fPIE', '-c', str(cpath), '-o', str(obj)], check=True)
     subprocess.run(cc + ['-DCONTROL_MAIN', str(cpath), '-o', str(cbinary)], check=True)
     subprocess.run(['rustc', '--edition=2021', '--test', str(rpath), '-C',
                     f'link-arg={obj.resolve()}', '-o', str(binary)], check=True)

@@ -589,7 +589,7 @@ elif mutation == 'early-id':
 with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / 'reload'
     obj = Path(tmp) / 'power.o'
-    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-x', 'c', '-c', '-', '-o', obj],
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-fPIE', '-x', 'c', '-c', '-', '-o', obj],
                    input=code, text=True, check=True)
     subprocess.run(['rustc', '--edition=2021', '-', '-C', f'link-arg={obj}', '-o', binary],
                    input=rust, text=True, check=True)

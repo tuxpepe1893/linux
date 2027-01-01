@@ -305,6 +305,19 @@ impl Channels {
         self.devctl_doorbell_since = None;
     }
 
+    /// Empties the submit rings and forgets the producers. The other rings are in the initdata
+    /// graph. No firmware may run.
+    pub(crate) fn hib_reset(&mut self) -> Result {
+        for ring in &self.submit {
+            ring.state.fill(0, 0, ring.state.size)?;
+            ring.ring.fill(0, 0, ring.ring.size)?;
+        }
+        self.producer = [0; 3];
+        self.devctl_producer = 0;
+        self.reset_idle_policy_after_restart();
+        Ok(())
+    }
+
     /// A submit channel's ring.
     pub(crate) fn channel(&self, channel: Channel) -> &Ring {
         &self.submit[channel as usize]

@@ -140,7 +140,13 @@ static int apple_dart_gen3_hw_tlb_command_range(struct apple_dart_stream_map*m,b
 struct list_head {int count;};
 struct iommu_resv_region {u64 start,length,dva;int prot,type;struct list_head list;};
 struct device_node {int count;u32 value;};
-struct iommu_device;struct device {struct device_node*of_node;struct apple_dart_master_cfg*cfg;struct iommu_device*iommu;struct iommu_group *iommu_group;};
+struct iommu_device;
+struct device {
+	struct device_node *of_node;
+	struct apple_dart_master_cfg *cfg;
+	struct iommu_device *iommu;
+	struct iommu_group *iommu_group;
+};
 static int of_property_count_u32_elems(struct device_node*np,const char*s){assert(!strcmp(s,"apple,firmware-root-handoff"));return np->count;}
 static int of_property_read_u32(struct device_node*np,const char*s,u32*v){assert(!strcmp(s,"apple,firmware-root-handoff"));*v=np->value;return np->count<1?-EINVAL:0;}
 #define dev_iommu_priv_get(d) ((d)->cfg)
